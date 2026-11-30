@@ -83,12 +83,6 @@ function schedule_(datos) {
 
   var ctx = hojaConIndices_(datos && datos.hoja);
   if (ctx.error) return json_({ ok: false, error: ctx.error });
-  if (ctx.iScheduled < 0 || ctx.iDate < 0 || ctx.iHour < 0) {
-    return json_({
-      ok: false,
-      error: 'Faltan columnas scheduled, date y/o hour en la fila 1',
-    });
-  }
 
   var fila = -1;
   for (var r = 1; r < ctx.valores.length; r++) {
@@ -105,26 +99,58 @@ function schedule_(datos) {
       ? true
       : esVerdadero_(datos.scheduled);
 
-  ctx.hoja.getRange(fila, ctx.iScheduled + 1).setValue(scheduled);
-  ctx.hoja.getRange(fila, ctx.iDate + 1).setValue(textoCelda_(datos.date));
-  ctx.hoja.getRange(fila, ctx.iHour + 1).setValue(textoCelda_(datos.hour));
-  // name/email son opcionales: si la columna no existe, se ignoran.
-  if (ctx.iName >= 0 && datos.name !== undefined) {
-    ctx.hoja.getRange(fila, ctx.iName + 1).setValue(textoCelda_(datos.name));
+  // Solo toca scheduled/date/hour si vienen en el payload (permite solo-detalle).
+  var tocaSchedule =
+    datos.scheduled !== undefined ||
+    datos.date !== undefined ||
+    datos.hour !== undefined ||
+    datos.name !== undefined ||
+    datos.email !== undefined;
+
+  if (tocaSchedule) {
+    if (ctx.iScheduled < 0 || ctx.iDate < 0 || ctx.iHour < 0) {
+      return json_({
+        ok: false,
+        error: 'Faltan columnas scheduled, date y/o hour en la fila 1',
+      });
+    }
+    ctx.hoja.getRange(fila, ctx.iScheduled + 1).setValue(scheduled);
+    if (datos.date !== undefined) {
+      ctx.hoja.getRange(fila, ctx.iDate + 1).setValue(textoCelda_(datos.date));
+    }
+    if (datos.hour !== undefined) {
+      ctx.hoja.getRange(fila, ctx.iHour + 1).setValue(textoCelda_(datos.hour));
+    }
+    if (ctx.iName >= 0 && datos.name !== undefined) {
+      ctx.hoja.getRange(fila, ctx.iName + 1).setValue(textoCelda_(datos.name));
+    }
+    if (ctx.iEmail >= 0 && datos.email !== undefined) {
+      ctx.hoja.getRange(fila, ctx.iEmail + 1).setValue(textoCelda_(datos.email));
+    }
   }
-  if (ctx.iEmail >= 0 && datos.email !== undefined) {
-    ctx.hoja.getRange(fila, ctx.iEmail + 1).setValue(textoCelda_(datos.email));
+
+  // Columna «detalle»: mensaje de error DIAN u observación. Se crea si falta.
+  if (datos.detalle !== undefined) {
+    var iDetalle = ctx.iDetalle;
+    if (iDetalle < 0) {
+      iDetalle = asegurarColumnaDetalle_(ctx.hoja);
+      ctx.iDetalle = iDetalle;
+    }
+    if (iDetalle >= 0) {
+      ctx.hoja.getRange(fila, iDetalle + 1).setValue(textoCelda_(datos.detalle));
+    }
   }
 
   return json_({
     ok: true,
     hoja: ctx.nombreHoja,
     cedula: cedula,
-    scheduled: scheduled,
-    date: textoCelda_(datos.date),
-    hour: textoCelda_(datos.hour),
-    name: ctx.iName >= 0 ? textoCelda_(datos.name) : null,
-    email: ctx.iEmail >= 0 ? textoCelda_(datos.email) : null,
+    scheduled: tocaSchedule ? scheduled : null,
+    date: datos.date !== undefined ? textoCelda_(datos.date) : null,
+    hour: datos.hour !== undefined ? textoCelda_(datos.hour) : null,
+    name: ctx.iName >= 0 && datos.name !== undefined ? textoCelda_(datos.name) : null,
+    email: ctx.iEmail >= 0 && datos.email !== undefined ? textoCelda_(datos.email) : null,
+    detalle: datos.detalle !== undefined ? textoCelda_(datos.detalle) : null,
   });
 }
 
@@ -182,7 +208,21 @@ function hojaConIndices_(nombreHoja) {
     iCelular: headers.indexOf('celular'),
     iCola: headers.indexOf('cola'),
     iTipoPersona: headers.indexOf('tipopersona'),
+    iDetalle: headers.indexOf('detalle'),
   };
+}
+
+/** Crea la columna «detalle» al final del encabezado si no existe. @return {number} índice 0-based */
+function asegurarColumnaDetalle_(hoja) {
+  if (!hoja) return -1;
+  var lastCol = Math.max(hoja.getLastColumn(), 1);
+  var headers = hoja.getRange(1, 1, 1, lastCol).getValues()[0];
+  for (var i = 0; i < headers.length; i++) {
+    if (String(headers[i] || '').trim().toLowerCase() === 'detalle') return i;
+  }
+  var col = lastCol + 1;
+  hoja.getRange(1, col).setValue('detalle').setFontWeight('bold');
+  return col - 1;
 }
 
 // Comparación de cola sin mayúsculas ni espacios (A == a == " A ").

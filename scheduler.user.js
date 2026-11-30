@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.4-sandbox
+// @version      2.0.5-sandbox
 // @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
@@ -82,10 +82,12 @@
             hoja: '',
             ciudades: ['Bogota', 'Medellin', 'Cali', 'Bucaramanga', 'Manizales'],
             colas: ['A', 'B', 'C', 'D', 'E', 'F'],
-            timeoutMs: 15000,
+            timeoutMs: 30000,
+            reintentosSchedule: 3,
             refrescoSegundos: 60,
             edadMaximaCacheSegundos: 300,
-            proteccionAgendadoMs: 10 * 60 * 1000,
+            // 30 min: evita que un sync borre un true local si la Sheet falló al escribir.
+            proteccionAgendadoMs: 30 * 60 * 1000,
         },
 
         intervaloSegundos: 30,
@@ -350,7 +352,8 @@
         });
     }
 
-    function actualizarClienteSheet({ cedula, date, hour, name, email, scheduled = true }) {
+    function actualizarClienteSheet(opts = {}) {
+        const { cedula, date, hour, name, email, detalle, scheduled } = opts;
         const base = urlSheet();
         const hoja = nombreHoja();
         if (!base) return Promise.reject(new Error('no hay URL de Sheet configurada'));
@@ -360,18 +363,34 @@
             action: 'schedule',
             hoja,
             cedula: String(cedula),
-            scheduled: scheduled ? 'true' : 'false',
-            date: date || '',
-            hour: hour || '',
-            name: name || '',
-            email: email || '',
         });
+        if (scheduled !== undefined) qs.set('scheduled', scheduled ? 'true' : 'false');
+        if (date !== undefined) qs.set('date', date || '');
+        if (hour !== undefined) qs.set('hour', hour || '');
+        if (name !== undefined) qs.set('name', name || '');
+        if (email !== undefined) qs.set('email', email || '');
+        if (detalle !== undefined) qs.set('detalle', detalle || '');
         return gmRequest({ method: 'GET', url: base + sep + qs.toString() }).then((data) => {
             if (!data || data.ok === false) {
                 throw new Error((data && data.error) || 'la Sheet rechazó la actualización');
             }
             return data;
         });
+    }
+
+    async function actualizarClienteSheetConReintentos(opts, intentos) {
+        const max = Math.max(1, Number(intentos) || CONFIG.sheet.reintentosSchedule || 3);
+        let ultimo = null;
+        for (let i = 1; i <= max; i++) {
+            try {
+                return await actualizarClienteSheet(opts);
+            } catch (e) {
+                ultimo = e;
+                log(`Sheet schedule intento ${i}/${max} falló: ${(e && e.message) || e}`);
+                if (i < max) await new Promise((r) => setTimeout(r, 800 * i));
+            }
+        }
+        throw ultimo || new Error('Sheet schedule falló');
     }
 
     let refrescoEnCurso = false;
@@ -838,6 +857,75 @@
         return s;
     }
 
+    /** YYYY-MM-DD del día de la cita según el ISO que lista DIAN. */
+    function ymdDeIsoCita(iso) {
+        const m = String(iso || '').match(/^(\d{4}-\d{2}-\d{2})/);
+        return m ? m[1] : '';
+    }
+
+    /** Hoy en America/Bogota como YYYY-MM-DD. */
+    function ymdHoyBogota() {
+        try {
+            return new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'America/Bogota',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+            }).format(new Date());
+        } catch (_) {
+            const d = new Date();
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        }
+    }
+
+    /** Fecha limpia para la Sheet (sin hora). */
+    function fechaLimpiaParaSheet(iso) {
+        return ymdDeIsoCita(iso) || '';
+    }
+
+    function horaLimpiaParaSheet(slot) {
+        if (!slot) return '';
+        const c = String(slot.Contenido || '').trim();
+        if (c) return c;
+        const h = String(slot.HoraAgenda || '');
+        const m = h.match(/T(\d{2}:\d{2})/);
+        return m ? m[1] : h;
+    }
+
+    function mensajeErrorValidador(r) {
+        const objs = r && r.ObjetosEncontrados;
+        if (Array.isArray(objs) && objs.length) {
+            const o0 = objs[0];
+            if (typeof o0 === 'string') {
+                const t = o0.trim();
+                if (t && !/^manejador/i.test(t)) return t;
+            }
+        }
+        const a = String((r && r.ErrorString) || '').trim();
+        if (a) return a;
+        const b = String((r && r.MensajeAdicional) || '').trim();
+        if (b) return b;
+        return String((r && r.DetalleAdicional) || '').trim();
+    }
+
+    function esMensajeClienteConCita(msg) {
+        const s = String(msg || '');
+        if (!s) return false;
+        if (/excede|excedi[oó]/i.test(s) && /m[aá]ximo/i.test(s) && /citas/i.test(s)) {
+            return true;
+        }
+        const n = normalizarTextoMatch(s);
+        const textos = CONFIG.textosClienteConCita || [];
+        for (let i = 0; i < textos.length; i++) {
+            const t = normalizarTextoMatch(textos[i]);
+            if (t && (n.includes(t) || t.includes(n))) return true;
+        }
+        return false;
+    }
+
     function tokenInfo() {
         return String((CONFIG.validador && CONFIG.validador.infoServicioWeb) || '').trim();
     }
@@ -986,7 +1074,21 @@
             .filter(Boolean);
         if (!fechas.length) throw new SinCupo('Fechas vacías');
 
-        const fechaElegida = fechaIsoParaHoras(fechas[0]);
+        const hoy = ymdHoyBogota();
+        const fechaFutura = fechas.find((f) => {
+            const ymd = ymdDeIsoCita(f);
+            return ymd && ymd > hoy;
+        });
+        if (!fechaFutura) {
+            throw new SinCupo(
+                'sin fechas posteriores a hoy (' + hoy + '); disponibles: ' + fechas.map(ymdDeIsoCita).join(', '),
+            );
+        }
+        if (ymdDeIsoCita(fechas[0]) !== ymdDeIsoCita(fechaFutura)) {
+            log(`Fecha: se omite hoy/pasado; se usa ${ymdDeIsoCita(fechaFutura)} (hoy Bogotá=${hoy})`);
+        }
+
+        const fechaElegida = fechaIsoParaHoras(fechaFutura);
         const citaHoras = plantillaCita(tipo, tipoVirt);
         citaHoras.Cola = citaFechas.Cola;
         citaHoras.Fecha = fechaElegida;
@@ -1051,15 +1153,9 @@
             Recurso: recurso,
         });
         if (!rReserva.Encontrado) {
-            const err =
-                rReserva.ErrorString ||
-                rReserva.MensajeAdicional ||
-                rReserva.DetalleAdicional ||
-                'Reserva falló';
-            if (/máximo de citas|maximo de citas|excedió/i.test(String(err))) {
-                throw new ClienteConCita(err);
-            }
-            throw new Error('Reserva: ' + err);
+            const err = mensajeErrorValidador(rReserva) || 'Reserva falló';
+            if (esMensajeClienteConCita(err)) throw new ClienteConCita(err);
+            throw new ErrorAgendamiento('Reserva: ' + err, err);
         }
 
         const reservaObj = deserializarObjValidador(
@@ -1077,15 +1173,9 @@
             Recurso: recurso,
         });
         if (!rCreo.Encontrado) {
-            const err =
-                rCreo.ErrorString ||
-                rCreo.MensajeAdicional ||
-                rCreo.DetalleAdicional ||
-                'CreoCita falló';
-            if (/máximo de citas|maximo de citas|excedió/i.test(String(err))) {
-                throw new ClienteConCita(err);
-            }
-            throw new Error('CreoCita: ' + err);
+            const err = mensajeErrorValidador(rCreo) || 'CreoCita falló';
+            if (esMensajeClienteConCita(err)) throw new ClienteConCita(err);
+            throw new ErrorAgendamiento('CreoCita: ' + err, err);
         }
 
         const objs = Array.isArray(rCreo.ObjetosEncontrados) ? rCreo.ObjetosEncontrados : [];
@@ -1093,7 +1183,8 @@
             codigoCita: objs[0],
             idInterno: objs[1],
             fecha: fechaIso,
-            hora: slot.Contenido || slot.HoraAgenda,
+            fechaSheet: fechaLimpiaParaSheet(fechaIso),
+            hora: horaLimpiaParaSheet(slot),
             idAgenda: cita.IdAgenda,
         };
     }
@@ -1112,6 +1203,13 @@
     }
     ClienteConCita.prototype = Object.create(Error.prototype);
 
+    function ErrorAgendamiento(msg, detalle) {
+        this.name = 'ErrorAgendamiento';
+        this.message = msg || 'error agendamiento';
+        this.detalle = detalle || msg || '';
+    }
+    ErrorAgendamiento.prototype = Object.create(Error.prototype);
+
     function FinCola(msg) {
         this.name = 'FinCola';
         this.message = msg || 'cola vacía';
@@ -1124,25 +1222,31 @@
     function esClienteConCita(e) {
         return e && (e.name === 'ClienteConCita' || e instanceof ClienteConCita);
     }
+    function esErrorAgendamiento(e) {
+        return e && (e.name === 'ErrorAgendamiento' || e instanceof ErrorAgendamiento);
+    }
     function esFinCola(e) {
         return e && (e.name === 'FinCola' || e instanceof FinCola);
     }
 
     // ─── Agendado / alarma ───────────────────────────────────────────────────
 
-    async function marcarAgendado({ date, hour, name, email } = {}) {
+    async function marcarAgendado({ date, hour, name, email, detalle } = {}) {
         const clientes = cargarClientes();
         const cedula = clienteActual && clienteActual.cedula;
-        if (cedula == null) return;
+        if (cedula == null) return { sheetOk: false };
         const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
-        if (idx < 0) return;
+        if (idx < 0) return { sheetOk: false };
         const prev = clientes[idx];
+        const dateSheet = date || '';
+        const hourSheet = hour || '';
         clientes[idx] = {
             ...prev,
             scheduled: true,
+            detalle: detalle !== undefined ? detalle : prev.detalle || '',
             cita: {
-                fecha: date || '',
-                hora: hour || '',
+                fecha: dateSheet,
+                hora: hourSheet,
                 tramite: textoCiudadPreferida(prev),
                 agendadoEn: new Date().toISOString(),
             },
@@ -1150,19 +1254,40 @@
             email: email || prev.email,
         };
         guardarClientes(clientes);
-        if (CONFIG.sheet.activo && urlSheet()) {
-            try {
-                await actualizarClienteSheet({
-                    cedula,
-                    date: date || '',
-                    hour: hour || '',
-                    name: name || prev.nombre || '',
-                    email: email || prev.email || '',
-                    scheduled: true,
-                });
-            } catch (e) {
-                log('Sheet schedule falló: ' + e.message);
-            }
+        if (!(CONFIG.sheet.activo && urlSheet())) return { sheetOk: true };
+        try {
+            const payload = {
+                cedula,
+                date: dateSheet,
+                hour: hourSheet,
+                name: name || prev.nombre || '',
+                email: email || prev.email || '',
+                scheduled: true,
+            };
+            if (detalle !== undefined) payload.detalle = detalle;
+            await actualizarClienteSheetConReintentos(payload);
+            return { sheetOk: true };
+        } catch (e) {
+            log('Sheet schedule falló tras reintentos: ' + ((e && e.message) || e));
+            return { sheetOk: false, error: (e && e.message) || String(e) };
+        }
+    }
+
+    /** Solo escribe columna detalle (no marca scheduled). */
+    async function marcarSoloDetalle(detalle) {
+        const cedula = clienteActual && clienteActual.cedula;
+        if (cedula == null || detalle == null) return;
+        const clientes = cargarClientes();
+        const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
+        if (idx >= 0) {
+            clientes[idx] = { ...clientes[idx], detalle: String(detalle) };
+            guardarClientes(clientes);
+        }
+        if (!(CONFIG.sheet.activo && urlSheet())) return;
+        try {
+            await actualizarClienteSheetConReintentos({ cedula, detalle: String(detalle) });
+        } catch (e) {
+            log('Sheet detalle falló: ' + ((e && e.message) || e));
         }
     }
 
@@ -1391,14 +1516,34 @@
             const cita = await reservarYCrear(cliente, cola, fechaConsultada, slot);
             softSeguidos = 0;
 
-            await marcarAgendado({
-                date: cita.fecha,
+            const sheetRes = await marcarAgendado({
+                date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
                 hour: cita.hora,
                 name: `${cliente.nombre} ${cliente.apellido}`.trim(),
                 email: cliente.email,
             });
+            if (!sheetRes.sheetOk) {
+                log('AVISO: cita DIAN OK pero Sheet no confirmó true — se reintentará escribir');
+                try {
+                    await actualizarClienteSheetConReintentos({
+                        cedula: cliente.cedula,
+                        date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
+                        hour: cita.hora,
+                        name: `${cliente.nombre} ${cliente.apellido}`.trim(),
+                        email: cliente.email,
+                        scheduled: true,
+                        detalle:
+                            'Cita DIAN OK ' +
+                            cita.codigoCita +
+                            '; Sheet falló al marcar: ' +
+                            (sheetRes.error || ''),
+                    });
+                } catch (e2) {
+                    log('Sheet aún falló tras OK DIAN: ' + ((e2 && e2.message) || e2));
+                }
+            }
 
-            const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${cliente.cedula}`;
+            const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${cita.fechaSheet || ''} · ${cliente.cedula}`;
             log('OK ' + msg);
             celebracionExito(msg);
 
@@ -1417,9 +1562,26 @@
             }
             if (esClienteConCita(e)) {
                 log('Cliente con cita: ' + e.message);
-                await marcarAgendado({ date: '', hour: '' });
+                await marcarAgendado({
+                    date: '',
+                    hour: '',
+                    detalle: e.message || 'cliente con cita',
+                });
                 softSeguidos = 0;
                 programarSiguiente(1000, { soft: false });
+                return;
+            }
+            if (esErrorAgendamiento(e)) {
+                log('Error agendamiento (sin marcar true): ' + e.message);
+                await marcarSoloDetalle(e.detalle || e.message);
+                softSeguidos += 1;
+                const softMax = softMaxSeguidos();
+                if (softMax > 0 && softSeguidos >= softMax) {
+                    softSeguidos = 0;
+                    recargarInicio('soft máx error agendamiento');
+                    return;
+                }
+                programarSiguiente(intervaloMs(), { soft: true });
                 return;
             }
             if (esSinCupo(e)) {
@@ -1575,6 +1737,7 @@
             const v = selectCiudad.value.trim();
             if (v) localStorage.setItem(CLAVE_HOJA, v);
             else localStorage.removeItem(CLAVE_HOJA);
+            guardarEstado({ ejecutando: false, proximo: 0 });
             pintar(v ? `Ciudad: ${v}` : 'Ciudad borrada.');
         };
 
@@ -1589,6 +1752,7 @@
             const v = selectCola.value.trim();
             if (v) localStorage.setItem(CLAVE_COLA, v);
             else localStorage.removeItem(CLAVE_COLA);
+            guardarEstado({ ejecutando: false, proximo: 0 });
             pintar(v ? `Cola ${v}` : 'Cola: toda la hoja');
         };
 
@@ -1630,7 +1794,12 @@
                 }
                 softSeguidos = 0;
                 pararAlarma();
-                guardarEstado({ activo: false, reintentoSoft: false, proximo: 0 });
+                guardarEstado({
+                    activo: false,
+                    ejecutando: false,
+                    reintentoSoft: false,
+                    proximo: 0,
+                });
                 pintar('Detenido.');
             } else {
                 if (window.Notification && Notification.permission === 'default') {
@@ -1638,7 +1807,15 @@
                 }
                 softSeguidos = 0;
                 localStorage.removeItem(claveSync());
-                guardarEstado({ activo: true, ciclos: 0, proximo: 0, reintentoSoft: false });
+                // Forzar ejecutando=false: si quedó true de un ciclo a medias,
+                // ejecutarCiclo hacía return silencioso tras «Iniciando POST…».
+                guardarEstado({
+                    activo: true,
+                    ejecutando: false,
+                    ciclos: 0,
+                    proximo: 0,
+                    reintentoSoft: false,
+                });
                 pintar('Iniciando POST…');
                 ejecutarCiclo();
             }

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.7-sandbox
-// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check + watchdog recarga si página rota.
+// @version      2.0.8-sandbox
+// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check (jQuery) + watchdog recarga si página rota.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -30,13 +30,13 @@
             softMaxOpciones: [0, 10, 20, 30, 50, 100],
         },
 
-        // Página DIAN rota (JS=HTML, Sys undefined, Detener sin ciclo):
-        // 1) health-check antes del POST → recarga
+        // Página DIAN rota (JS=HTML / jQuery caído, Detener sin ciclo):
+        // 1) health-check antes del POST (solo jQuery.ajax; Sys NO es obligatorio)
         // 2) watchdog si activo sin progreso → recarga
         paginaRota: {
             healthCheck: true,
-            healthReintentos: 5,
-            healthEsperaMs: 1500,
+            healthReintentos: 8,
+            healthEsperaMs: 1000,
             watchdog: true,
             // umbral = max(minSegundos, multiplo × intervalo)
             watchdogMultiploIntervalo: 3,
@@ -1460,10 +1460,9 @@
     function paginaDianLista() {
         const win = vistaPagina();
         const jq = win.jQuery || win.$;
-        if (!jq || typeof jq.ajax !== 'function') return false;
-        // ASP.NET AJAX: si Sys falta, suele ser JS servido como HTML (página rota).
-        if (typeof win.Sys === 'undefined') return false;
-        return true;
+        // El POST solo necesita jQuery.ajax. Sys a menudo falta aunque la página sirva
+        // para ValidadorValidar; no bloquear el arranque por Sys.
+        return !!(jq && typeof jq.ajax === 'function');
     }
 
     function sleepMs(ms) {
@@ -1473,16 +1472,17 @@
     async function asegurarPaginaLista() {
         const cfg = CONFIG.paginaRota || {};
         if (cfg.healthCheck === false) return true;
-        const intentos = Math.max(1, Number(cfg.healthReintentos) || 5);
-        const espera = Math.max(200, Number(cfg.healthEsperaMs) || 1500);
+        const intentos = Math.max(1, Number(cfg.healthReintentos) || 8);
+        const espera = Math.max(200, Number(cfg.healthEsperaMs) || 1000);
         for (let i = 0; i < intentos; i++) {
-            if (paginaDianLista()) return true;
-            log(
-                'Health-check: página no lista (Sys/jQuery) ' +
-                    (i + 1) +
-                    '/' +
-                    intentos,
-            );
+            if (paginaDianLista()) {
+                const win = vistaPagina();
+                if (typeof win.Sys === 'undefined') {
+                    log('Health-check: jQuery OK (Sys ausente; se sigue igual)');
+                }
+                return true;
+            }
+            log('Health-check: jQuery no listo ' + (i + 1) + '/' + intentos);
             if (i < intentos - 1) await sleepMs(espera);
         }
         return false;
@@ -1589,7 +1589,7 @@
 
         try {
             if (!(await asegurarPaginaLista())) {
-                recargarInicio('página rota (health-check Sys/jQuery)');
+                recargarInicio('página rota (health-check sin jQuery)');
                 return;
             }
             marcarProgreso();

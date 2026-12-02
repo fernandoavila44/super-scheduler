@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.6-sandbox
+// @version      2.0.7-sandbox
 // @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check + watchdog recarga si página rota.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
@@ -9,8 +9,8 @@
 // @grant        unsafeWindow
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
-// @downloadURL  https://raw.githubusercontent.com/fernandoavila44/super-scheduler/sandbox/scheduler.user.js
-// @updateURL    https://raw.githubusercontent.com/fernandoavila44/super-scheduler/sandbox/scheduler.user.js
+// @downloadURL  https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
+// @updateURL    https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
 // ==/UserScript==
 //
 // sandbox = POST (nueva vía). master = oficial con clics (no tocar desde aquí).

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.5-sandbox
-// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics.
+// @version      2.0.6-sandbox
+// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check + watchdog recarga si página rota.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -28,6 +28,20 @@
             softMaxSeguidos: 20,
             // 0 = sin tope (no recargar por soft consecutivos)
             softMaxOpciones: [0, 10, 20, 30, 50, 100],
+        },
+
+        // Página DIAN rota (JS=HTML, Sys undefined, Detener sin ciclo):
+        // 1) health-check antes del POST → recarga
+        // 2) watchdog si activo sin progreso → recarga
+        paginaRota: {
+            healthCheck: true,
+            healthReintentos: 5,
+            healthEsperaMs: 1500,
+            watchdog: true,
+            // umbral = max(minSegundos, multiplo × intervalo)
+            watchdogMultiploIntervalo: 3,
+            watchdogMinSegundos: 90,
+            watchdogTickMs: 5000,
         },
 
         validador: {
@@ -127,6 +141,7 @@
 
     let softSeguidos = 0;
     let timerReintento = null;
+    let timerWatchdog = null;
     let clienteActual = null;
     let configValidador = null;
     let origenBlobValidador = '';
@@ -1292,6 +1307,11 @@
     }
 
     function detener(mensaje, opts = {}) {
+        pararWatchdog();
+        if (timerReintento) {
+            clearTimeout(timerReintento);
+            timerReintento = null;
+        }
         guardarEstado({ activo: false, ejecutando: false, ultimo: mensaje });
         pintar(mensaje, true);
         refrescarBoton();
@@ -1435,22 +1455,120 @@
         };
     }
 
+    // ─── Página rota (health-check + watchdog) ───────────────────────────────
+
+    function paginaDianLista() {
+        const win = vistaPagina();
+        const jq = win.jQuery || win.$;
+        if (!jq || typeof jq.ajax !== 'function') return false;
+        // ASP.NET AJAX: si Sys falta, suele ser JS servido como HTML (página rota).
+        if (typeof win.Sys === 'undefined') return false;
+        return true;
+    }
+
+    function sleepMs(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    async function asegurarPaginaLista() {
+        const cfg = CONFIG.paginaRota || {};
+        if (cfg.healthCheck === false) return true;
+        const intentos = Math.max(1, Number(cfg.healthReintentos) || 5);
+        const espera = Math.max(200, Number(cfg.healthEsperaMs) || 1500);
+        for (let i = 0; i < intentos; i++) {
+            if (paginaDianLista()) return true;
+            log(
+                'Health-check: página no lista (Sys/jQuery) ' +
+                    (i + 1) +
+                    '/' +
+                    intentos,
+            );
+            if (i < intentos - 1) await sleepMs(espera);
+        }
+        return false;
+    }
+
+    function watchdogMs() {
+        const cfg = CONFIG.paginaRota || {};
+        const multiplo = Math.max(1, Number(cfg.watchdogMultiploIntervalo) || 3);
+        const minSeg = Math.max(30, Number(cfg.watchdogMinSegundos) || 90);
+        return Math.max(minSeg, multiplo * intervaloSegundos()) * 1000;
+    }
+
+    function marcarProgreso(extra = {}) {
+        guardarEstado({ ultimoProgresoAt: Date.now(), ...extra });
+    }
+
+    function pararWatchdog() {
+        if (timerWatchdog) {
+            clearInterval(timerWatchdog);
+            timerWatchdog = null;
+        }
+    }
+
+    function iniciarWatchdog() {
+        const cfg = CONFIG.paginaRota || {};
+        if (cfg.watchdog === false) return;
+        pararWatchdog();
+        const tick = Math.max(2000, Number(cfg.watchdogTickMs) || 5000);
+        timerWatchdog = setInterval(() => {
+            const est = leerEstado();
+            if (!est.activo) {
+                pararWatchdog();
+                return;
+            }
+            const progreso = Number(est.ultimoProgresoAt) || 0;
+            if (!progreso) {
+                marcarProgreso();
+                return;
+            }
+            const limite = watchdogMs();
+            const edad = Date.now() - progreso;
+            if (edad < limite) return;
+            log(
+                'Watchdog: sin progreso ' +
+                    Math.round(edad / 1000) +
+                    's (límite ' +
+                    Math.round(limite / 1000) +
+                    's) → recarga',
+            );
+            pararWatchdog();
+            if (timerReintento) {
+                clearTimeout(timerReintento);
+                timerReintento = null;
+            }
+            recargarInicio('watchdog sin progreso');
+        }, tick);
+    }
+
     // ─── Ciclo POST ──────────────────────────────────────────────────────────
 
     function recargarInicio(motivo) {
         log('Recarga: ' + motivo);
-        guardarEstado({ ejecutando: false, reintentoSoft: false });
+        pararWatchdog();
+        if (timerReintento) {
+            clearTimeout(timerReintento);
+            timerReintento = null;
+        }
+        // Mantener activo para retomar tras reload; limpiar ejecutando trabado.
+        guardarEstado({
+            ejecutando: false,
+            reintentoSoft: false,
+            proximo: 0,
+            ultimoProgresoAt: Date.now(),
+        });
         location.href = CONFIG.urlInicio;
     }
 
     function programarSiguiente(esperaMs = intervaloMs(), { soft = false } = {}) {
         if (timerReintento) clearTimeout(timerReintento);
-        guardarEstado({
+        marcarProgreso({
             activo: true,
             ejecutando: false,
             reintentoSoft: !!soft,
             proximo: Date.now() + esperaMs,
         });
+        iniciarWatchdog();
         timerReintento = setTimeout(() => ejecutarCiclo({ soft }), esperaMs);
         pintar(
             soft
@@ -1464,10 +1582,18 @@
         if (!est.activo) return;
         if (est.ejecutando) return;
         guardarEstado({ ejecutando: true, ciclos: (est.ciclos || 0) + 1 });
+        marcarProgreso();
+        iniciarWatchdog();
         pararAlarma();
         clienteActual = null;
 
         try {
+            if (!(await asegurarPaginaLista())) {
+                recargarInicio('página rota (health-check Sys/jQuery)');
+                return;
+            }
+            marcarProgreso();
+
             if (!configValidadorLista()) {
                 throw new Error('sin blob Validador (pega en panel)');
             }
@@ -1792,6 +1918,7 @@
                     clearTimeout(timerReintento);
                     timerReintento = null;
                 }
+                pararWatchdog();
                 softSeguidos = 0;
                 pararAlarma();
                 guardarEstado({
@@ -1809,13 +1936,14 @@
                 localStorage.removeItem(claveSync());
                 // Forzar ejecutando=false: si quedó true de un ciclo a medias,
                 // ejecutarCiclo hacía return silencioso tras «Iniciando POST…».
-                guardarEstado({
+                marcarProgreso({
                     activo: true,
                     ejecutando: false,
                     ciclos: 0,
                     proximo: 0,
                     reintentoSoft: false,
                 });
+                iniciarWatchdog();
                 pintar('Iniciando POST…');
                 ejecutarCiclo();
             }
@@ -1846,11 +1974,16 @@
     const estado = leerEstado();
     if (!estado.activo) {
         pintar('Inactivo. Pulsa Iniciar (solo POST).');
-    } else if (!estado.proximo || Date.now() >= estado.proximo) {
-        ejecutarCiclo();
     } else {
-        programarSiguiente(Math.max(0, estado.proximo - Date.now()), {
-            soft: !!estado.reintentoSoft,
-        });
+        // Tras hang/página rota: no retomar con ejecutando trabado.
+        marcarProgreso({ ejecutando: false });
+        iniciarWatchdog();
+        if (!estado.proximo || Date.now() >= estado.proximo) {
+            ejecutarCiclo();
+        } else {
+            programarSiguiente(Math.max(0, estado.proximo - Date.now()), {
+                soft: !!estado.reintentoSoft,
+            });
+        }
     }
 })();

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.8-sandbox
-// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check (jQuery) + watchdog recarga si página rota.
+// @version      2.0.9-sandbox
+// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check (jQuery) + watchdog (mín 180s) si página rota.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -39,8 +39,9 @@
             healthEsperaMs: 1000,
             watchdog: true,
             // umbral = max(minSegundos, multiplo × intervalo)
+            // 180s: el POST de crear cita en página congestionada puede superar ~90s.
             watchdogMultiploIntervalo: 3,
-            watchdogMinSegundos: 90,
+            watchdogMinSegundos: 180,
             watchdogTickMs: 5000,
         },
 
@@ -1491,7 +1492,7 @@
     function watchdogMs() {
         const cfg = CONFIG.paginaRota || {};
         const multiplo = Math.max(1, Number(cfg.watchdogMultiploIntervalo) || 3);
-        const minSeg = Math.max(30, Number(cfg.watchdogMinSegundos) || 90);
+        const minSeg = Math.max(30, Number(cfg.watchdogMinSegundos) || 180);
         return Math.max(minSeg, multiplo * intervaloSegundos()) * 1000;
     }
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.10-sandbox
+// @version      2.0.11-sandbox
 // @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout Validador 180s. Health-check + watchdog (mín 180s).
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
@@ -58,11 +58,12 @@
                 'B6gSx1jrtrvdoc4pcVdirINR7P8xoQ5IklP9PrUAsdSdu1c9ImEmjsrph3zrOh2yK2z5itWhmB4PdKiUNylhmc7QST68YbrSbB7rlug+9ObO+ffBIbtuB6cLBt8jdJ5IoNOsM3N2DO3d6foQ/uT/NaynHzR/nuKnVHbpiQLJF2t7ee5AqkYf8QgWris6up9KXNUgOiu0H7+aHT5EQhhWTlC/PK4lCMRMRfhikcGgZNnQRnnf6EKbX/nT+47aVi7X5zgKiPkFAv3EtojQIpLPLKGBT4bOeEOH8HOcUh4waXoA94sYwTh3Qy44XCCf9cPiUUDIHmAON9flWg2DxgdR+3YTV+1KF1DlKJWccbLsT8/HAZ/RQuqZe5j+68FOooIco8PpHSoWeA06qhwM/sTkwQO0U5E769EJExRnVY/lPW0PS5ijcTmy9sisHimhjEZJ',
             blobEncriptado:
                 'n6ch/SV/k+dI4u2UFdFZt/brXMA9zVn5kM201dC5IYv7J3PpQUXUWqySuM59vvO2Emx2PVFvYTtaJ7Rd6sSsRSlPtbn2zrNctjIsohWmnJHvHUPuBieiBA0jm0eX62xUQ+6BFWhtYjg1ePMyZSQYL79D2dZBRPWvmBFKvDrg50aJU/0Tsgpc2oALqH1hAXFJfBsx+jJJ6QvEZWmJH+3a/g==',
-            // PII fija para Reserva/Creo (no por-cliente). Cédula/celular reales del row.
+            // PII fija para Reserva/Creo (no por-cliente). Solo cédula real del row.
             mascaraPii: {
                 nombre: 'A****D G******O',
                 apellido: 'B***C D*****U',
                 correo: 'co******tr@gm***.com',
+                celular: '3000056',
                 direccion: '********************',
             },
             direccionMascara: '********************',
@@ -465,9 +466,8 @@
 
     function clienteListoParaPost(c) {
         if (!c || c.scheduled) return false;
-        // nombre/apellido/correo van con máscara fija; del row: cédula + celular.
-        if (!c.celular) return false;
-        return true;
+        // nombre/apellido/correo/celular: máscara fija; del row solo cédula (+ tipo).
+        return !!(c.cedula != null && String(c.cedula).trim());
     }
 
     function textoCiudadPreferida(cliente) {
@@ -1264,7 +1264,7 @@
             Apellido: String(mask.apellido || 'B***C D*****U'),
             NumeroDocumento: String(cliente.cedula || '').replace(/\D/g, ''),
             CorreoElectronico: String(mask.correo || 'co******tr@gm***.com'),
-            Celular: String(cliente.celular || ''),
+            Celular: String(mask.celular || '3000056'),
             Telefono: null,
             Direccion: String(
                 mask.direccion || cfg.direccionMascara || '********************',
@@ -1738,18 +1738,19 @@
             }
 
             const listos = pendientes.filter(clienteListoParaPost);
-            const sinCel = pendientes.length - listos.length;
-            if (sinCel > 0) {
-                log(`AVISO: ${sinCel} pendiente(s) sin celular (cédula/celular reales; PII fija en POST)`);
-            }
             if (!listos.length) {
-                throw new SinCupo('ningún pendiente tiene celular para POST');
+                throw new SinCupo('ningún pendiente con cédula para POST');
             }
 
             const cliente = listos[0];
             clienteActual = cliente;
+            const maskCel =
+                (CONFIG.validador &&
+                    CONFIG.validador.mascaraPii &&
+                    CONFIG.validador.mascaraPii.celular) ||
+                '3000056';
             log(
-                `Cliente ${cliente.cedula} · cel=${cliente.celular} · tipo=${cliente.tipoPersona} · PII fija`,
+                `Cliente ${cliente.cedula} · cel máscara=${maskCel} · tipo=${cliente.tipoPersona} · PII fija`,
             );
 
             pintar('Resolviendo cola…');
@@ -2099,7 +2100,7 @@
     instalarHookValidador();
     crearPanel();
     log(
-        `sandbox 2.0.10 · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+        `sandbox 2.0.11 · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();

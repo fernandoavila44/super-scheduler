@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.9-sandbox
-// @description  [SANDBOX] Agendamiento DIAN solo por ValidadorValidar (Fechas/Horas/Reserva/Creo). Sin clics. Health-check (jQuery) + watchdog (mín 180s) si página rota.
+// @version      2.0.10-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout Validador 180s. Health-check + watchdog (mín 180s).
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -52,11 +52,19 @@
             // Devoluciones
             categoriaCodigo: '13',
             tipoEspecialidadVirtual: '2',
-            timeoutMs: 60000,
+            // 180s: Creo/Reserva en página congestionada puede superar 60–90s.
+            timeoutMs: 180000,
             infoServicioWeb:
                 'B6gSx1jrtrvdoc4pcVdirINR7P8xoQ5IklP9PrUAsdSdu1c9ImEmjsrph3zrOh2yK2z5itWhmB4PdKiUNylhmc7QST68YbrSbB7rlug+9ObO+ffBIbtuB6cLBt8jdJ5IoNOsM3N2DO3d6foQ/uT/NaynHzR/nuKnVHbpiQLJF2t7ee5AqkYf8QgWris6up9KXNUgOiu0H7+aHT5EQhhWTlC/PK4lCMRMRfhikcGgZNnQRnnf6EKbX/nT+47aVi7X5zgKiPkFAv3EtojQIpLPLKGBT4bOeEOH8HOcUh4waXoA94sYwTh3Qy44XCCf9cPiUUDIHmAON9flWg2DxgdR+3YTV+1KF1DlKJWccbLsT8/HAZ/RQuqZe5j+68FOooIco8PpHSoWeA06qhwM/sTkwQO0U5E769EJExRnVY/lPW0PS5ijcTmy9sisHimhjEZJ',
             blobEncriptado:
                 'n6ch/SV/k+dI4u2UFdFZt/brXMA9zVn5kM201dC5IYv7J3PpQUXUWqySuM59vvO2Emx2PVFvYTtaJ7Rd6sSsRSlPtbn2zrNctjIsohWmnJHvHUPuBieiBA0jm0eX62xUQ+6BFWhtYjg1ePMyZSQYL79D2dZBRPWvmBFKvDrg50aJU/0Tsgpc2oALqH1hAXFJfBsx+jJJ6QvEZWmJH+3a/g==',
+            // PII fija para Reserva/Creo (no por-cliente). Cédula/celular reales del row.
+            mascaraPii: {
+                nombre: 'A****D G******O',
+                apellido: 'B***C D*****U',
+                correo: 'co******tr@gm***.com',
+                direccion: '********************',
+            },
             direccionMascara: '********************',
             idTipoDocumento: '2',
             // Si hay match ciudad → Id, se salta manejadorEncontroColas (4 POSTs).
@@ -457,7 +465,8 @@
 
     function clienteListoParaPost(c) {
         if (!c || c.scheduled) return false;
-        if (!c.nombre || !c.apellido || !c.email || !c.celular) return false;
+        // nombre/apellido/correo van con máscara fija; del row: cédula + celular.
+        if (!c.celular) return false;
         return true;
     }
 
@@ -799,7 +808,7 @@
             JSON.stringify(respuestaBase) +
             '}';
 
-        const timeoutMs = cfg.timeoutMs || 60000;
+        const timeoutMs = cfg.timeoutMs || 180000;
         return await new Promise((resolve, reject) => {
             let listo = false;
             const timer = setTimeout(() => {
@@ -870,6 +879,7 @@
         if (/T00:00:00(\.000)?Z$/i.test(s)) {
             return s.replace(/T00:00:00(\.000)?Z$/i, 'T05:00:00.000Z');
         }
+        if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s + 'T05:00:00.000Z';
         return s;
     }
 
@@ -896,6 +906,87 @@
             return `${y}-${m}-${day}`;
         }
     }
+
+    // Festivos nacionales Colombia (año actual + siguiente). Incluye Emiliani + Chiquinquirá 2026.
+    const FESTIVOS_CO = [
+        '2025-01-01',
+        '2025-01-06',
+        '2025-03-24',
+        '2025-04-17',
+        '2025-04-18',
+        '2025-05-01',
+        '2025-06-02',
+        '2025-06-23',
+        '2025-06-30',
+        '2025-07-20',
+        '2025-08-07',
+        '2025-08-18',
+        '2025-10-13',
+        '2025-11-03',
+        '2025-11-17',
+        '2025-12-08',
+        '2025-12-25',
+        '2026-01-01',
+        '2026-01-12',
+        '2026-03-23',
+        '2026-04-02',
+        '2026-04-03',
+        '2026-05-01',
+        '2026-05-18',
+        '2026-06-08',
+        '2026-06-15',
+        '2026-06-29',
+        '2026-07-13',
+        '2026-07-20',
+        '2026-08-07',
+        '2026-08-17',
+        '2026-10-12',
+        '2026-11-02',
+        '2026-11-16',
+        '2026-12-08',
+        '2026-12-25',
+    ];
+    const FESTIVOS_CO_SET = new Set(FESTIVOS_CO);
+
+    function ymdSumarDias(ymd, dias) {
+        const parts = String(ymd || '').split('-').map(Number);
+        if (parts.length !== 3 || parts.some((n) => !n && n !== 0)) return '';
+        const utc = Date.UTC(parts[0], parts[1] - 1, parts[2] + Number(dias || 0));
+        const d = new Date(utc);
+        const y = d.getUTCFullYear();
+        const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const day = String(d.getUTCDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    }
+
+    function esFinDeSemanaYmd(ymd) {
+        const parts = String(ymd || '').split('-').map(Number);
+        if (parts.length !== 3) return true;
+        const dow = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+        return dow === 0 || dow === 6;
+    }
+
+    function esDiaHabilColombia(ymd) {
+        if (!ymd) return false;
+        if (esFinDeSemanaYmd(ymd)) return false;
+        if (FESTIVOS_CO_SET.has(ymd)) return false;
+        return true;
+    }
+
+    /** Siguiente día hábil CO (después de hoy Bogotá); no mismo día. */
+    function siguienteDiaHabilColombiaYmd(desdeYmd) {
+        let ymd = ymdSumarDias(desdeYmd || ymdHoyBogota(), 1);
+        for (let i = 0; i < 60 && ymd; i++) {
+            if (esDiaHabilColombia(ymd)) return ymd;
+            ymd = ymdSumarDias(ymd, 1);
+        }
+        return ymd;
+    }
+
+    // Cache una vez al cargar el script (fechaIsoParaHoras → …T05:00:00.000Z).
+    const FECHA_ISO_HORAS_CACHE = fechaIsoParaHoras(
+        siguienteDiaHabilColombiaYmd(ymdHoyBogota()),
+    );
 
     /** Fecha limpia para la Sheet (sin hora). */
     function fechaLimpiaParaSheet(iso) {
@@ -1061,7 +1152,36 @@
         );
     }
 
-    async function consultarFechasHoras(cola, tipoCliente) {
+    async function postHorasParaFecha(cola, tipoCliente, fechaElegida) {
+        const cfg = CONFIG.validador || {};
+        const recurso = cfg.recurso || 'CitasDIAN';
+        const tipoVirt = String(cfg.tipoEspecialidadVirtual || '2');
+        const tipo = String(tipoCliente || '1');
+        const citaHoras = plantillaCita(tipo, tipoVirt);
+        citaHoras.Cola = {
+            IdEspecialidad: Number(cola.IdEspecialidad),
+            Nombre: cola.Nombre || null,
+        };
+        citaHoras.Fecha = fechaElegida;
+
+        const rHoras = await postValidadorValidar({
+            Fuente: 'Validador',
+            Encontrado: false,
+            DetalleAdicional: 'manejadorEncontroHoras',
+            ObjetosEncontrados: [JSON.stringify(citaHoras)],
+            Recurso: recurso,
+        });
+        if (!rHoras.Encontrado) {
+            throw new SinCupo('Horas: ' + (rHoras.DetalleAdicional || 'sin cupo'));
+        }
+        const slots = listaDesdeObjetosEncontrados(rHoras).filter(
+            (h) => h && h.IdentificadoresAgendas && h.HoraAgenda,
+        );
+        if (!slots.length) throw new SinCupo('sin horas disponibles');
+        return slots;
+    }
+
+    async function consultarFechasFallback(cola, tipoCliente) {
         const cfg = CONFIG.validador || {};
         const recurso = cfg.recurso || 'CitasDIAN';
         const token = tokenInfo();
@@ -1097,49 +1217,58 @@
         });
         if (!fechaFutura) {
             throw new SinCupo(
-                'sin fechas posteriores a hoy (' + hoy + '); disponibles: ' + fechas.map(ymdDeIsoCita).join(', '),
+                'sin fechas posteriores a hoy (' +
+                    hoy +
+                    '); disponibles: ' +
+                    fechas.map(ymdDeIsoCita).join(', '),
             );
         }
         if (ymdDeIsoCita(fechas[0]) !== ymdDeIsoCita(fechaFutura)) {
-            log(`Fecha: se omite hoy/pasado; se usa ${ymdDeIsoCita(fechaFutura)} (hoy Bogotá=${hoy})`);
+            log(
+                `Fecha fallback: se omite hoy/pasado; se usa ${ymdDeIsoCita(fechaFutura)} (hoy Bogotá=${hoy})`,
+            );
         }
 
         const fechaElegida = fechaIsoParaHoras(fechaFutura);
-        const citaHoras = plantillaCita(tipo, tipoVirt);
-        citaHoras.Cola = citaFechas.Cola;
-        citaHoras.Fecha = fechaElegida;
-
-        const rHoras = await postValidadorValidar({
-            Fuente: 'Validador',
-            Encontrado: false,
-            DetalleAdicional: 'manejadorEncontroHoras',
-            ObjetosEncontrados: [JSON.stringify(citaHoras)],
-            Recurso: recurso,
-        });
-        if (!rHoras.Encontrado) {
-            throw new SinCupo('Horas: ' + (rHoras.DetalleAdicional || 'sin cupo'));
-        }
-
-        const slots = listaDesdeObjetosEncontrados(rHoras).filter(
-            (h) => h && h.IdentificadoresAgendas && h.HoraAgenda,
-        );
-        if (!slots.length) throw new SinCupo('sin horas disponibles');
-
+        const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
         return { fechas, fechaConsultada: fechaElegida, slots };
+    }
+
+    async function consultarFechasHoras(cola, tipoCliente) {
+        const fechaElegida = FECHA_ISO_HORAS_CACHE;
+        log(`Horas directo con fecha hábil cacheada ${fechaElegida} (sin POST Fechas)`);
+        try {
+            const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
+            return {
+                fechas: [fechaElegida],
+                fechaConsultada: fechaElegida,
+                slots,
+            };
+        } catch (e) {
+            if (!esSinCupo(e)) throw e;
+            log(
+                'Horas vacío/falló con fecha cacheada → fallback Fechas: ' +
+                    ((e && e.message) || e),
+            );
+            return await consultarFechasFallback(cola, tipoCliente);
+        }
     }
 
     function usuarioDesdeCliente(cliente) {
         const cfg = CONFIG.validador || {};
+        const mask = cfg.mascaraPii || {};
         return {
             IdTipoCliente: String(cliente.tipoPersona || '1'),
             IdTipoDocumento: String(cfg.idTipoDocumento || '2'),
-            Nombre: String(cliente.nombre || ''),
-            Apellido: String(cliente.apellido || ''),
+            Nombre: String(mask.nombre || 'A****D G******O'),
+            Apellido: String(mask.apellido || 'B***C D*****U'),
             NumeroDocumento: String(cliente.cedula || '').replace(/\D/g, ''),
-            CorreoElectronico: String(cliente.email || ''),
+            CorreoElectronico: String(mask.correo || 'co******tr@gm***.com'),
             Celular: String(cliente.celular || ''),
             Telefono: null,
-            Direccion: String(cfg.direccionMascara || '********************'),
+            Direccion: String(
+                mask.direccion || cfg.direccionMascara || '********************',
+            ),
             IdCiudad: 0,
             IdEstado: 0,
             AceptaPoliticaDatos: true,
@@ -1609,27 +1738,25 @@
             }
 
             const listos = pendientes.filter(clienteListoParaPost);
-            const sinPii = pendientes.length - listos.length;
-            if (sinPii > 0) {
-                log(`AVISO: ${sinPii} pendiente(s) sin nombre/apellido/email/celular enmascarados`);
+            const sinCel = pendientes.length - listos.length;
+            if (sinCel > 0) {
+                log(`AVISO: ${sinCel} pendiente(s) sin celular (cédula/celular reales; PII fija en POST)`);
             }
             if (!listos.length) {
-                throw new SinCupo(
-                    'ningún pendiente tiene PII enmascarada (nombre/apellido/email/celular)',
-                );
+                throw new SinCupo('ningún pendiente tiene celular para POST');
             }
 
             const cliente = listos[0];
             clienteActual = cliente;
             log(
-                `Cliente ${cliente.cedula} · ${cliente.nombre} ${cliente.apellido} · tipo=${cliente.tipoPersona}`,
+                `Cliente ${cliente.cedula} · cel=${cliente.celular} · tipo=${cliente.tipoPersona} · PII fija`,
             );
 
             pintar('Resolviendo cola…');
             const cola = await resolverColaPorTramite(cliente);
             log(`Cola IdEspecialidad=${cola.IdEspecialidad} · ${cola.Nombre}`);
 
-            pintar('Consultando Fechas/Horas…');
+            pintar('Consultando Horas…');
             const { fechaConsultada, slots } = await consultarFechasHoras(
                 cola,
                 cliente.tipoPersona,
@@ -1971,6 +2098,9 @@
 
     instalarHookValidador();
     crearPanel();
+    log(
+        `sandbox 2.0.10 · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+    );
 
     const estado = leerEstado();
     if (!estado.activo) {

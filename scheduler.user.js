@@ -1,19 +1,22 @@
 // ==UserScript==
-// @name         Super Scheduler (sandbox)
+// @name         Super Scheduler (jarvis)
 // @namespace    super-scheduler
-// @version      2.0.11-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout Validador 180s. Health-check + watchdog (mín 180s).
+// @version      2.1.0-jarvis
+// @description  [JARVIS] Poll local API → Reserva/Creo (sin Horas en agendador). Máscara PII fija. Timeout Validador 180s. Health-check + watchdog (mín 180s).
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
-// @downloadURL  https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
-// @updateURL    https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
+// @connect      127.0.0.1
+// @connect      localhost
+// @connect      192.168.40.5
+// @downloadURL  https://github.com/fernandoavila44/super-scheduler/raw/jarvis/scheduler.user.js
+// @updateURL    https://github.com/fernandoavila44/super-scheduler/raw/jarvis/scheduler.user.js
 // ==/UserScript==
 //
-// sandbox = POST (nueva vía). master = oficial con clics (no tocar desde aquí).
+// jarvis = poll API local (vigilante hace Horas). sandbox = Horas+Reserva+Creo. master = clics (no tocar).
 //
 
 (function () {
@@ -118,6 +121,17 @@
         intervalosSegundos: [5, 10, 15, 30, 45, 60],
         segundosAntesDelSiguienteCliente: 0,
 
+        // Jarvis: vigilante publica slots en API local; este script solo Reserva→Creo.
+        // apiBase: misma PC → 127.0.0.1; otras PCs en LAN → IP de Fernando-PC.
+        jarvis: {
+            activo: true,
+            apiBase: 'http://192.168.40.5:8787',
+            pollMs: 250,
+            // false = nunca llama Horas aquí (solo API). true = fallback Horas si API vacía/404.
+            usarHorasLocal: false,
+            timeoutMs: 5000,
+        },
+
         textosClienteConCita: [
             'El usuario excedió el número máximo de citas por día para el mismo servicio',
             'El usuario excedió el número máximo de citas solicitadas abiertas',
@@ -148,8 +162,17 @@
     const CLAVE_SOFT_MAX = 'ssSoftMaxSeguidos';
     const CLAVE_VALIDADOR_BLOB = 'ssValidadorBlob';
     const CLAVE_LOG = 'ssMonitorLog';
+    const CLAVE_JARVIS_TS = 'ssJarvisLastTs';
 
     let softSeguidos = 0;
+    /** @type {Record<string, string|number>} last consumed API ts per ciudad */
+    let jarvisLastTs = (() => {
+        try {
+            return JSON.parse(localStorage.getItem(CLAVE_JARVIS_TS) || '{}') || {};
+        } catch (_) {
+            return {};
+        }
+    })();
     let timerReintento = null;
     let timerWatchdog = null;
     let clienteActual = null;
@@ -1254,6 +1277,152 @@
         }
     }
 
+    function jarvisActivo() {
+        return !!(CONFIG.jarvis && CONFIG.jarvis.activo);
+    }
+
+    function jarvisApiBase() {
+        return String((CONFIG.jarvis && CONFIG.jarvis.apiBase) || 'http://127.0.0.1:8787').replace(
+            /\/+$/,
+            '',
+        );
+    }
+
+    function persistirJarvisTs() {
+        try {
+            localStorage.setItem(CLAVE_JARVIS_TS, JSON.stringify(jarvisLastTs));
+        } catch (_) {
+            /* ignore */
+        }
+    }
+
+    function gmGetJson(url, timeoutMs) {
+        return new Promise((resolve, reject) => {
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                reject(new Error('falta GM_xmlhttpRequest'));
+                return;
+            }
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                timeout: timeoutMs || 5000,
+                anonymous: true,
+                onload: (res) => {
+                    if (res.status === 404) {
+                        resolve(null);
+                        return;
+                    }
+                    if (res.status < 200 || res.status >= 300) {
+                        reject(new Error('Jarvis API HTTP ' + res.status));
+                        return;
+                    }
+                    try {
+                        resolve(JSON.parse(res.responseText));
+                    } catch (e) {
+                        reject(e);
+                    }
+                },
+                onerror: () => reject(new Error('Jarvis API red')),
+                ontimeout: () => reject(new Error('Jarvis API timeout')),
+            });
+        });
+    }
+
+    function ciudadClaveParaJarvis(cliente, cola) {
+        const hoja = nombreHoja();
+        const desdeHoja = claveCiudadDesdeTexto(hoja);
+        if (desdeHoja) return desdeHoja;
+        const preferida = textoCiudadPreferida(cliente);
+        const desdePref = claveCiudadDesdeTexto(preferida);
+        if (desdePref) return desdePref;
+        if (cola && cola.origen && String(cola.origen).indexOf('mapa:') === 0) {
+            return String(cola.origen).slice(6);
+        }
+        return claveCiudadDesdeTexto((cola && cola.Nombre) || '') || 'bogota';
+    }
+
+    /**
+     * Poll GET /slots?ciudad= until a payload with new ts and non-empty slots,
+     * or until script detenido. Returns { fechaConsultada, slots, ts }.
+     */
+    async function esperarSlotsJarvis(ciudadKey) {
+        const cfg = CONFIG.jarvis || {};
+        const pollMs = Math.max(50, Number(cfg.pollMs) || 250);
+        const timeoutMs = Number(cfg.timeoutMs) || 5000;
+        const base = jarvisApiBase();
+        const url = base + '/slots?ciudad=' + encodeURIComponent(ciudadKey);
+        let polls = 0;
+
+        while (true) {
+            if (!leerEstado().activo) throw new FinCola('detenido mientras poll Jarvis');
+            polls += 1;
+            let payload = null;
+            try {
+                payload = await gmGetJson(url, timeoutMs);
+            } catch (e) {
+                if (polls === 1 || polls % 40 === 0) {
+                    log('Jarvis poll ERR: ' + ((e && e.message) || e));
+                }
+                await new Promise((r) => setTimeout(r, pollMs));
+                continue;
+            }
+
+            if (payload && Array.isArray(payload.slots) && payload.slots.length) {
+                const ts = payload.ts;
+                const prev = jarvisLastTs[ciudadKey];
+                // Solo ignora ts ya consumidos tras Creo OK (si Reserva falla, reintenta mismo ts).
+                if (ts != null && String(ts) !== String(prev)) {
+                    const slots = payload.slots.filter(
+                        (h) => h && h.IdentificadoresAgendas && h.HoraAgenda,
+                    );
+                    if (slots.length) {
+                        const fecha =
+                            payload.fecha ||
+                            FECHA_ISO_HORAS_CACHE ||
+                            fechaIsoParaHoras(siguienteDiaHabilColombiaYmd(ymdHoyBogota()));
+                        log(
+                            `Jarvis hit ${ciudadKey} ts=${ts} slots=${slots.length} (polls=${polls})`,
+                        );
+                        return {
+                            fechas: [fecha],
+                            fechaConsultada: fecha,
+                            slots,
+                            ts,
+                        };
+                    }
+                }
+            }
+
+            if (polls === 1 || polls % 40 === 0) {
+                pintar(
+                    `Jarvis poll ${ciudadKey}… (${polls}, ~${pollMs}ms) API ${base}`,
+                );
+                marcarProgreso();
+            }
+            await new Promise((r) => setTimeout(r, pollMs));
+        }
+    }
+
+    async function obtenerSlotsParaCiclo(cliente, cola) {
+        if (jarvisActivo()) {
+            const ciudadKey = ciudadClaveParaJarvis(cliente, cola);
+            pintar('Jarvis: esperando slots API (' + ciudadKey + ')…');
+            try {
+                return await esperarSlotsJarvis(ciudadKey);
+            } catch (e) {
+                if (esFinCola(e)) throw e;
+                if (CONFIG.jarvis && CONFIG.jarvis.usarHorasLocal) {
+                    log(
+                        'Jarvis falló → Horas local: ' + ((e && e.message) || e),
+                    );
+                    return await consultarFechasHoras(cola, cliente.tipoPersona);
+                }
+                throw e;
+            }
+        }
+        return await consultarFechasHoras(cola, cliente.tipoPersona);
+    }
+
     function usuarioDesdeCliente(cliente) {
         const cfg = CONFIG.validador || {};
         const mask = cfg.mascaraPii || {};
@@ -1690,6 +1859,11 @@
         location.href = CONFIG.urlInicio;
     }
 
+    function esperaSoftJarvisMs() {
+        if (!jarvisActivo()) return intervaloMs();
+        return Math.max(500, Number((CONFIG.jarvis && CONFIG.jarvis.pollMs) || 250) * 2);
+    }
+
     function programarSiguiente(esperaMs = intervaloMs(), { soft = false } = {}) {
         if (timerReintento) clearTimeout(timerReintento);
         marcarProgreso({
@@ -1757,11 +1931,10 @@
             const cola = await resolverColaPorTramite(cliente);
             log(`Cola IdEspecialidad=${cola.IdEspecialidad} · ${cola.Nombre}`);
 
-            pintar('Consultando Horas…');
-            const { fechaConsultada, slots } = await consultarFechasHoras(
-                cola,
-                cliente.tipoPersona,
-            );
+            pintar(jarvisActivo() ? 'Jarvis: poll API…' : 'Consultando Horas…');
+            const slotsPack = await obtenerSlotsParaCiclo(cliente, cola);
+            const { fechaConsultada, slots } = slotsPack;
+            const jarvisTs = slotsPack.ts;
             const slot = slots[0];
             log(
                 `Slot ${slot.Contenido || slot.HoraAgenda} → ${slot.IdentificadoresAgendas} (${slots.length} disponibles)`,
@@ -1770,6 +1943,11 @@
             pintar('Reserva → Creo…');
             const cita = await reservarYCrear(cliente, cola, fechaConsultada, slot);
             softSeguidos = 0;
+            if (jarvisActivo() && jarvisTs != null) {
+                const ck = ciudadClaveParaJarvis(cliente, cola);
+                jarvisLastTs[ck] = jarvisTs;
+                persistirJarvisTs();
+            }
 
             const sheetRes = await marcarAgendado({
                 date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
@@ -1836,7 +2014,7 @@
                     recargarInicio('soft máx error agendamiento');
                     return;
                 }
-                programarSiguiente(intervaloMs(), { soft: true });
+                programarSiguiente(esperaSoftJarvisMs(), { soft: true });
                 return;
             }
             if (esSinCupo(e)) {
@@ -1853,7 +2031,7 @@
                     recargarInicio('soft máx sin cupo');
                     return;
                 }
-                programarSiguiente(intervaloMs(), { soft: true });
+                programarSiguiente(esperaSoftJarvisMs(), { soft: true });
                 return;
             }
             softSeguidos += 1;
@@ -1865,7 +2043,7 @@
                 recargarInicio('soft máx error');
                 return;
             }
-            programarSiguiente(intervaloMs(), { soft: true });
+            programarSiguiente(esperaSoftJarvisMs(), { soft: true });
         } finally {
             guardarEstado({ ejecutando: false });
         }
@@ -1900,7 +2078,9 @@
             'border-radius:8px;padding:10px 12px;font:12px/1.4 system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.25);max-width:340px';
 
         const titulo = document.createElement('strong');
-        titulo.textContent = 'Super Scheduler · POST';
+        titulo.textContent = jarvisActivo()
+            ? 'Super Scheduler · Jarvis'
+            : 'Super Scheduler · POST';
 
         $estado = document.createElement('div');
         $estado.style.margin = '6px 0';
@@ -2073,7 +2253,7 @@
                     reintentoSoft: false,
                 });
                 iniciarWatchdog();
-                pintar('Iniciando POST…');
+                pintar(jarvisActivo() ? 'Iniciando Jarvis…' : 'Iniciando POST…');
                 ejecutarCiclo();
             }
             refrescarBoton();
@@ -2100,12 +2280,18 @@
     instalarHookValidador();
     crearPanel();
     log(
-        `sandbox 2.0.11 · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+        jarvisActivo()
+            ? `jarvis 2.1.0 · API ${jarvisApiBase()} · poll ${CONFIG.jarvis.pollMs}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`
+            : `sandbox · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();
     if (!estado.activo) {
-        pintar('Inactivo. Pulsa Iniciar (solo POST).');
+        pintar(
+            jarvisActivo()
+                ? 'Inactivo. Pulsa Iniciar (Jarvis: API→Reserva→Creo).'
+                : 'Inactivo. Pulsa Iniciar (solo POST).',
+        );
     } else {
         // Tras hang/página rota: no retomar con ejecutando trabado.
         marcarProgreso({ ejecutando: false });

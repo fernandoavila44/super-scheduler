@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Super Scheduler (jarvis)
 // @namespace    super-scheduler
-// @version      2.1.2-jarvis
-// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
+// @version      2.1.3-jarvis
+// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · buffer audit agendados JSON · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        unsafeWindow
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
@@ -153,6 +155,8 @@
     const CLAVE_LOG = 'ssMonitorLog';
     const CLAVE_JARVIS_TS = 'ssJarvisLastTs';
     const CLAVE_LOTE = 'ssJarvisLote';
+    /** Buffer audit local (Creo OK): GM_setValue preferido + localStorage fallback. */
+    const CLAVE_AGENDADOS_BUFFER = 'jarvisAgendadosBuffer';
 
     /** @type {Record<string, string|number>} last consumed API ts per ciudad */
     let jarvisLastTs = (() => {
@@ -175,6 +179,117 @@
         );
         return corrida;
     }
+
+    /** ISO-like local time America/Bogota; fallback Date.now(). */
+    function tsLocalBogota() {
+        try {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'America/Bogota',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+            }).formatToParts(new Date());
+            const get = (t) => {
+                const p = parts.find((x) => x.type === t);
+                return p ? p.value : '';
+            };
+            const hh = get('hour') === '24' ? '00' : get('hour');
+            return `${get('year')}-${get('month')}-${get('day')}T${hh}:${get('minute')}:${get('second')}-05:00`;
+        } catch (_) {
+            return Date.now();
+        }
+    }
+
+    /** In-memory cache so parallel Creo OK paths don't clobber each other. */
+    let bufferAgendadosCache = null;
+
+    function leerBufferAgendadosDesdeStorage() {
+        try {
+            if (typeof GM_getValue === 'function') {
+                const raw = GM_getValue(CLAVE_AGENDADOS_BUFFER, '[]');
+                const parsed = typeof raw === 'string' ? JSON.parse(raw || '[]') : raw;
+                if (Array.isArray(parsed)) return parsed;
+            }
+        } catch (_) {
+            /* fall through */
+        }
+        try {
+            const parsed = JSON.parse(localStorage.getItem(CLAVE_AGENDADOS_BUFFER) || '[]');
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
+    function cargarBufferAgendados() {
+        if (!bufferAgendadosCache) bufferAgendadosCache = leerBufferAgendadosDesdeStorage();
+        return bufferAgendadosCache;
+    }
+
+    function guardarBufferAgendados(arr) {
+        const lista = Array.isArray(arr) ? arr : [];
+        bufferAgendadosCache = lista;
+        const json = JSON.stringify(lista);
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(CLAVE_AGENDADOS_BUFFER, json);
+        } catch (_) {
+            /* ignore */
+        }
+        try {
+            localStorage.setItem(CLAVE_AGENDADOS_BUFFER, json);
+        } catch (_) {
+            /* ignore */
+        }
+        return lista;
+    }
+
+    /**
+     * Append audit entry on Creo OK (sheetOk starts false; update after Sheet write).
+     * @returns {number} index in buffer
+     */
+    function appendBufferAgendado(entry) {
+        const arr = cargarBufferAgendados();
+        arr.push(entry);
+        guardarBufferAgendados(arr);
+        return arr.length - 1;
+    }
+
+    function actualizarBufferSheetOk(index, sheetOk) {
+        if (index == null || index < 0) return;
+        const arr = cargarBufferAgendados();
+        if (index >= arr.length) return;
+        arr[index] = { ...arr[index], sheetOk: !!sheetOk };
+        guardarBufferAgendados(arr);
+    }
+
+    function descargarBufferAgendadosJson() {
+        const arr = cargarBufferAgendados();
+        const blob = new Blob([JSON.stringify(arr, null, 2)], {
+            type: 'application/json',
+        });
+        const ts = tsLocalBogota();
+        const stamp =
+            typeof ts === 'number'
+                ? String(ts)
+                : String(ts).replace(/[:]/g, '-').slice(0, 19);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `jarvis-agendados-${stamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        return arr.length;
+    }
+
+    function limpiarBufferAgendados() {
+        guardarBufferAgendados([]);
+    }
+
     let configValidador = null;
     let origenBlobValidador = '';
     let hookValidadorListo = false;
@@ -1470,21 +1585,38 @@
                     clienteActual = cliente;
                     try {
                         const cita = await hacerCreo(reservaOk, slot, fechaIso);
+                        const fechaSheet =
+                            cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha);
+                        const fechaHora = [fechaSheet, cita.hora]
+                            .filter(Boolean)
+                            .join(' ')
+                            .trim();
+                        // Audit buffer: Creo OK → append before/alongside Sheet write.
+                        const bufIdx = appendBufferAgendado({
+                            tsLocal: tsLocalBogota(),
+                            cedula: cliente.cedula,
+                            ciudad: nombreHoja(),
+                            cola: nombreCola() || (cola && cola.Nombre) || '',
+                            cita: cita.codigoCita,
+                            fechaHora,
+                            sheetOk: false,
+                        });
                         const sheetRes = await marcarAgendado({
-                            date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
+                            date: fechaSheet,
                             hour: cita.hora,
                             name: `${cliente.nombre} ${cliente.apellido}`.trim(),
                             email: cliente.email,
                             cliente,
                         });
-                        if (!sheetRes.sheetOk) {
+                        let sheetOkFinal = !!(sheetRes && sheetRes.sheetOk);
+                        if (!sheetOkFinal) {
                             log(
                                 'AVISO: cita DIAN OK pero Sheet no confirmó true — se reintentará escribir',
                             );
                             try {
                                 await actualizarClienteSheetConReintentos({
                                     cedula: cliente.cedula,
-                                    date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
+                                    date: fechaSheet,
                                     hour: cita.hora,
                                     name: `${cliente.nombre} ${cliente.apellido}`.trim(),
                                     email: cliente.email,
@@ -1495,14 +1627,17 @@
                                         '; Sheet falló al marcar: ' +
                                         (sheetRes.error || ''),
                                 });
+                                sheetOkFinal = true;
                             } catch (e2) {
                                 log(
                                     'Sheet aún falló tras OK DIAN: ' +
                                         ((e2 && e2.message) || e2),
                                 );
+                                sheetOkFinal = false;
                             }
                         }
-                        const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${cita.fechaSheet || ''} · ${cliente.cedula}`;
+                        actualizarBufferSheetOk(bufIdx, sheetOkFinal);
+                        const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${fechaSheet || ''} · ${cliente.cedula}`;
                         log('OK ' + msg);
                         celebracionExito(msg);
                         return { ok: true, msg };
@@ -2253,6 +2388,30 @@
         inputLote.onblur = persistirLote;
         labelLote.appendChild(inputLote);
 
+        const botonDescargarBuffer = document.createElement('button');
+        botonDescargarBuffer.textContent = 'Descargar JSON';
+        botonDescargarBuffer.title = 'Descargar buffer local de agendados (Creo OK)';
+        botonDescargarBuffer.style.cssText = estiloBtn;
+        botonDescargarBuffer.onclick = () => {
+            const n = descargarBufferAgendadosJson();
+            pintar(n ? `Buffer: ${n} entrada(s) descargada(s).` : 'Buffer vacío.');
+        };
+
+        const botonLimpiarBuffer = document.createElement('button');
+        botonLimpiarBuffer.textContent = 'Limpiar buffer';
+        botonLimpiarBuffer.title = 'Borrar buffer local jarvisAgendadosBuffer';
+        botonLimpiarBuffer.style.cssText = estiloBtn;
+        botonLimpiarBuffer.onclick = () => {
+            const n = cargarBufferAgendados().length;
+            if (!n) {
+                pintar('Buffer ya vacío.');
+                return;
+            }
+            if (!window.confirm(`¿Limpiar buffer de agendados (${n})?`)) return;
+            limpiarBufferAgendados();
+            pintar('Buffer limpio.');
+        };
+
         refrescarBoton = () => {
             boton.textContent = leerEstado().activo ? 'Detener' : 'Iniciar';
         };
@@ -2292,7 +2451,16 @@
         };
 
         refrescarBoton();
-        botones.append(boton, botonSheet, botonBlob, selectCiudad, selectCola, labelLote);
+        botones.append(
+            boton,
+            botonSheet,
+            botonBlob,
+            selectCiudad,
+            selectCola,
+            labelLote,
+            botonDescargarBuffer,
+            botonLimpiarBuffer,
+        );
         $panel.append(titulo, $estado, $jarvisMeta, $blobEstado, botones, bloqueBlob);
         document.body.appendChild($panel);
         configValidadorLista();
@@ -2304,7 +2472,7 @@
     instalarHookValidador();
     crearPanel();
     log(
-        `jarvis 2.1.2 · lote=${tamañoLote()} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
+        `jarvis 2.1.3 · lote=${tamañoLote()} · buffer=${cargarBufferAgendados().length} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();

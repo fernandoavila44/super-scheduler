@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (jarvis)
 // @namespace    super-scheduler
-// @version      2.1.4-jarvis
-// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · buffer audit agendados JSON · watchdog 3/6/10 min (default 6) · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
+// @version      2.1.5-jarvis
+// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · buffer audit · timeout compartido watchdog+Validador 3/6/10 min (default 6) · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -51,8 +51,9 @@
             // Devoluciones
             categoriaCodigo: '13',
             tipoEspecialidadVirtual: '2',
-            // 180s: Creo/Reserva en página congestionada puede superar 60–90s.
-            timeoutMs: 180000,
+            // Misma fuente que watchdog hang: ssJarvisWatchdogSeg → watchdogSegundos().
+            // Valor inicial = default 6 min; sincronizarTimeoutsCompartidos() lo mantiene al día.
+            timeoutMs: 360000,
             infoServicioWeb:
                 'B6gSx1jrtrvdoc4pcVdirINR7P8xoQ5IklP9PrUAsdSdu1c9ImEmjsrph3zrOh2yK2z5itWhmB4PdKiUNylhmc7QST68YbrSbB7rlug+9ObO+ffBIbtuB6cLBt8jdJ5IoNOsM3N2DO3d6foQ/uT/NaynHzR/nuKnVHbpiQLJF2t7ee5AqkYf8QgWris6up9KXNUgOiu0H7+aHT5EQhhWTlC/PK4lCMRMRfhikcGgZNnQRnnf6EKbX/nT+47aVi7X5zgKiPkFAv3EtojQIpLPLKGBT4bOeEOH8HOcUh4waXoA94sYwTh3Qy44XCCf9cPiUUDIHmAON9flWg2DxgdR+3YTV+1KF1DlKJWccbLsT8/HAZ/RQuqZe5j+68FOooIco8PpHSoWeA06qhwM/sTkwQO0U5E769EJExRnVY/lPW0PS5ijcTmy9sisHimhjEZJ',
             blobEncriptado:
@@ -370,7 +371,19 @@
         } catch {
             /* ignore */
         }
+        sincronizarTimeoutsCompartidos();
         return v;
+    }
+
+    /** Hang watchdog + Validador POST: misma duración (ssJarvisWatchdogSeg). */
+    function hangTimeoutMs() {
+        return Math.max(30, watchdogSegundos()) * 1000;
+    }
+
+    function sincronizarTimeoutsCompartidos() {
+        const ms = hangTimeoutMs();
+        if (CONFIG.validador) CONFIG.validador.timeoutMs = ms;
+        return ms;
     }
 
     const claveClientes = () => {
@@ -990,7 +1003,8 @@
             JSON.stringify(respuestaBase) +
             '}';
 
-        const timeoutMs = cfg.timeoutMs || 180000;
+        // Misma fuente que watchdog hang (dropdown / ssJarvisWatchdogSeg).
+        const timeoutMs = hangTimeoutMs();
         return await new Promise((resolve, reject) => {
             let listo = false;
             const timer = setTimeout(() => {
@@ -2049,7 +2063,7 @@
     }
 
     function watchdogMs() {
-        return Math.max(30, watchdogSegundos()) * 1000;
+        return hangTimeoutMs();
     }
 
     function marcarProgreso(extra = {}) {
@@ -2445,11 +2459,11 @@
         const labelWatchdog = document.createElement('label');
         labelWatchdog.style.cssText =
             'display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#333';
-        labelWatchdog.textContent = 'Watchdog';
-        labelWatchdog.title = 'Sin progreso → recarga (3 / 6 / 10 min)';
+        labelWatchdog.textContent = 'Timeout';
+        labelWatchdog.title = 'Watchdog hang + Validador POST (3 / 6 / 10 min)';
         const selectWatchdog = document.createElement('select');
         selectWatchdog.style.cssText = estiloBtn + ';max-width:90px';
-        selectWatchdog.title = 'Hang timeout sin progreso';
+        selectWatchdog.title = 'Hang + Validador timeout compartido';
         const watchdogLabels = { 180: '3 min', 360: '6 min', 600: '10 min' };
         for (const seg of WATCHDOG_PRESETS_SEG) {
             selectWatchdog.appendChild(new Option(watchdogLabels[seg], String(seg)));
@@ -2459,7 +2473,9 @@
             const v = persistirWatchdogSegundos(selectWatchdog.value);
             selectWatchdog.value = String(v);
             if (leerEstado().activo) iniciarWatchdog();
-            pintar(`Watchdog: ${watchdogLabels[v] || v + 's'}`);
+            pintar(
+                `Timeout: ${watchdogLabels[v] || v + 's'} (watchdog+Validador ${v}s)`,
+            );
         };
         labelWatchdog.appendChild(selectWatchdog);
 
@@ -2546,9 +2562,10 @@
     // ─── Arranque ────────────────────────────────────────────────────────────
 
     instalarHookValidador();
+    sincronizarTimeoutsCompartidos();
     crearPanel();
     log(
-        `jarvis 2.1.4 · lote=${tamañoLote()} · watchdog=${watchdogSegundos()}s · buffer=${cargarBufferAgendados().length} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
+        `jarvis 2.1.5 · lote=${tamañoLote()} · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · buffer=${cargarBufferAgendados().length} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();

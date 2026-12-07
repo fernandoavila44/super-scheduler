@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (jarvis)
 // @namespace    super-scheduler
-// @version      2.1.3-jarvis
-// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · buffer audit agendados JSON · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
+// @version      2.1.4-jarvis
+// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · buffer audit agendados JSON · watchdog 3/6/10 min (default 6) · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -38,8 +38,9 @@
             healthReintentos: 8,
             healthEsperaMs: 1000,
             watchdog: true,
-            // 180s: el POST de crear cita en página congestionada puede superar ~90s.
-            watchdogMinSegundos: 180,
+            // 360s default: Creo/Reserva en página lenta puede superar 3 min.
+            // Panel dropdown 3/6/10 min (GM ssJarvisWatchdogSeg) override.
+            watchdogMinSegundos: 360,
             watchdogTickMs: 5000,
         },
 
@@ -155,6 +156,9 @@
     const CLAVE_LOG = 'ssMonitorLog';
     const CLAVE_JARVIS_TS = 'ssJarvisLastTs';
     const CLAVE_LOTE = 'ssJarvisLote';
+    /** Watchdog hang timeout (segundos): GM_setValue preferido + localStorage fallback. */
+    const CLAVE_WATCHDOG_SEG = 'ssJarvisWatchdogSeg';
+    const WATCHDOG_PRESETS_SEG = [180, 360, 600];
     /** Buffer audit local (Creo OK): GM_setValue preferido + localStorage fallback. */
     const CLAVE_AGENDADOS_BUFFER = 'jarvisAgendadosBuffer';
 
@@ -315,6 +319,58 @@
         const n = Number(String(raw).trim());
         if (!Number.isFinite(n) || n < 1) return 1;
         return Math.min(50, Math.floor(n));
+    }
+
+    function watchdogDefaultSegundos() {
+        const cfg = CONFIG.paginaRota || {};
+        const n = Number(cfg.watchdogMinSegundos);
+        return Number.isFinite(n) && n >= 30 ? Math.floor(n) : 360;
+    }
+
+    /** Watchdog hang: GM (preferido) → localStorage → CONFIG default (360). Solo presets 180/360/600. */
+    function watchdogSegundos() {
+        let raw = null;
+        try {
+            if (typeof GM_getValue === 'function') {
+                const gm = GM_getValue(CLAVE_WATCHDOG_SEG, '');
+                if (gm != null && String(gm).trim() !== '') raw = String(gm).trim();
+            }
+        } catch {
+            /* ignore */
+        }
+        if (raw == null || raw === '') {
+            try {
+                const ls = localStorage.getItem(CLAVE_WATCHDOG_SEG);
+                if (ls != null && String(ls).trim() !== '') raw = String(ls).trim();
+            } catch {
+                /* ignore */
+            }
+        }
+        if (raw == null || raw === '') return watchdogDefaultSegundos();
+        const n = Number(raw);
+        if (!Number.isFinite(n) || !WATCHDOG_PRESETS_SEG.includes(Math.floor(n))) {
+            return watchdogDefaultSegundos();
+        }
+        return Math.floor(n);
+    }
+
+    function persistirWatchdogSegundos(seg) {
+        const n = Number(seg);
+        const v = WATCHDOG_PRESETS_SEG.includes(Math.floor(n))
+            ? Math.floor(n)
+            : watchdogDefaultSegundos();
+        const s = String(v);
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(CLAVE_WATCHDOG_SEG, s);
+        } catch {
+            /* ignore */
+        }
+        try {
+            localStorage.setItem(CLAVE_WATCHDOG_SEG, s);
+        } catch {
+            /* ignore */
+        }
+        return v;
     }
 
     const claveClientes = () => {
@@ -1993,9 +2049,7 @@
     }
 
     function watchdogMs() {
-        const cfg = CONFIG.paginaRota || {};
-        const minSeg = Math.max(30, Number(cfg.watchdogMinSegundos) || 180);
-        return minSeg * 1000;
+        return Math.max(30, watchdogSegundos()) * 1000;
     }
 
     function marcarProgreso(extra = {}) {
@@ -2388,6 +2442,27 @@
         inputLote.onblur = persistirLote;
         labelLote.appendChild(inputLote);
 
+        const labelWatchdog = document.createElement('label');
+        labelWatchdog.style.cssText =
+            'display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#333';
+        labelWatchdog.textContent = 'Watchdog';
+        labelWatchdog.title = 'Sin progreso → recarga (3 / 6 / 10 min)';
+        const selectWatchdog = document.createElement('select');
+        selectWatchdog.style.cssText = estiloBtn + ';max-width:90px';
+        selectWatchdog.title = 'Hang timeout sin progreso';
+        const watchdogLabels = { 180: '3 min', 360: '6 min', 600: '10 min' };
+        for (const seg of WATCHDOG_PRESETS_SEG) {
+            selectWatchdog.appendChild(new Option(watchdogLabels[seg], String(seg)));
+        }
+        selectWatchdog.value = String(watchdogSegundos());
+        selectWatchdog.onchange = () => {
+            const v = persistirWatchdogSegundos(selectWatchdog.value);
+            selectWatchdog.value = String(v);
+            if (leerEstado().activo) iniciarWatchdog();
+            pintar(`Watchdog: ${watchdogLabels[v] || v + 's'}`);
+        };
+        labelWatchdog.appendChild(selectWatchdog);
+
         const botonDescargarBuffer = document.createElement('button');
         botonDescargarBuffer.textContent = 'Descargar JSON';
         botonDescargarBuffer.title = 'Descargar buffer local de agendados (Creo OK)';
@@ -2458,6 +2533,7 @@
             selectCiudad,
             selectCola,
             labelLote,
+            labelWatchdog,
             botonDescargarBuffer,
             botonLimpiarBuffer,
         );
@@ -2472,7 +2548,7 @@
     instalarHookValidador();
     crearPanel();
     log(
-        `jarvis 2.1.3 · lote=${tamañoLote()} · buffer=${cargarBufferAgendados().length} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
+        `jarvis 2.1.4 · lote=${tamañoLote()} · watchdog=${watchdogSegundos()}s · buffer=${cargarBufferAgendados().length} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();

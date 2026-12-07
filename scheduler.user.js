@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.11-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout Validador 180s. Health-check + watchdog (mín 180s).
+// @version      2.0.12-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        unsafeWindow
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
@@ -38,10 +40,9 @@
             healthReintentos: 8,
             healthEsperaMs: 1000,
             watchdog: true,
-            // umbral = max(minSegundos, multiplo × intervalo)
-            // 180s: el POST de crear cita en página congestionada puede superar ~90s.
-            watchdogMultiploIntervalo: 3,
-            watchdogMinSegundos: 180,
+            // 360s default: Creo/Reserva en página lenta puede superar 3 min.
+            // Panel dropdown 3/6/10 min (GM ssSandboxWatchdogSeg) override.
+            watchdogMinSegundos: 360,
             watchdogTickMs: 5000,
         },
 
@@ -52,8 +53,9 @@
             // Devoluciones
             categoriaCodigo: '13',
             tipoEspecialidadVirtual: '2',
-            // 180s: Creo/Reserva en página congestionada puede superar 60–90s.
-            timeoutMs: 180000,
+            // Misma fuente que watchdog hang: ssSandboxWatchdogSeg → watchdogSegundos().
+            // Valor inicial = default 6 min; sincronizarTimeoutsCompartidos() lo mantiene al día.
+            timeoutMs: 360000,
             infoServicioWeb:
                 'B6gSx1jrtrvdoc4pcVdirINR7P8xoQ5IklP9PrUAsdSdu1c9ImEmjsrph3zrOh2yK2z5itWhmB4PdKiUNylhmc7QST68YbrSbB7rlug+9ObO+ffBIbtuB6cLBt8jdJ5IoNOsM3N2DO3d6foQ/uT/NaynHzR/nuKnVHbpiQLJF2t7ee5AqkYf8QgWris6up9KXNUgOiu0H7+aHT5EQhhWTlC/PK4lCMRMRfhikcGgZNnQRnnf6EKbX/nT+47aVi7X5zgKiPkFAv3EtojQIpLPLKGBT4bOeEOH8HOcUh4waXoA94sYwTh3Qy44XCCf9cPiUUDIHmAON9flWg2DxgdR+3YTV+1KF1DlKJWccbLsT8/HAZ/RQuqZe5j+68FOooIco8PpHSoWeA06qhwM/sTkwQO0U5E769EJExRnVY/lPW0PS5ijcTmy9sisHimhjEZJ',
             blobEncriptado:
@@ -148,6 +150,9 @@
     const CLAVE_SOFT_MAX = 'ssSoftMaxSeguidos';
     const CLAVE_VALIDADOR_BLOB = 'ssValidadorBlob';
     const CLAVE_LOG = 'ssMonitorLog';
+    /** Watchdog hang + Validador timeout (segundos): GM_setValue preferido + localStorage fallback. */
+    const CLAVE_WATCHDOG_SEG = 'ssSandboxWatchdogSeg';
+    const WATCHDOG_PRESETS_SEG = [180, 360, 600];
 
     let softSeguidos = 0;
     let timerReintento = null;
@@ -189,6 +194,70 @@
         if (permitidos.includes(guardado)) return guardado;
         const def = Number(rein.softMaxSeguidos) || 20;
         return permitidos.includes(def) ? def : 20;
+    }
+
+    function watchdogDefaultSegundos() {
+        const cfg = CONFIG.paginaRota || {};
+        const n = Number(cfg.watchdogMinSegundos);
+        return Number.isFinite(n) && n >= 30 ? Math.floor(n) : 360;
+    }
+
+    /** Hang + Validador: GM (preferido) → localStorage → CONFIG default (360). Solo presets 180/360/600. */
+    function watchdogSegundos() {
+        let raw = null;
+        try {
+            if (typeof GM_getValue === 'function') {
+                const gm = GM_getValue(CLAVE_WATCHDOG_SEG, '');
+                if (gm != null && String(gm).trim() !== '') raw = String(gm).trim();
+            }
+        } catch {
+            /* ignore */
+        }
+        if (raw == null || raw === '') {
+            try {
+                const ls = localStorage.getItem(CLAVE_WATCHDOG_SEG);
+                if (ls != null && String(ls).trim() !== '') raw = String(ls).trim();
+            } catch {
+                /* ignore */
+            }
+        }
+        if (raw == null || raw === '') return watchdogDefaultSegundos();
+        const n = Number(raw);
+        if (!Number.isFinite(n) || !WATCHDOG_PRESETS_SEG.includes(Math.floor(n))) {
+            return watchdogDefaultSegundos();
+        }
+        return Math.floor(n);
+    }
+
+    function persistirWatchdogSegundos(seg) {
+        const n = Number(seg);
+        const v = WATCHDOG_PRESETS_SEG.includes(Math.floor(n))
+            ? Math.floor(n)
+            : watchdogDefaultSegundos();
+        const s = String(v);
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(CLAVE_WATCHDOG_SEG, s);
+        } catch {
+            /* ignore */
+        }
+        try {
+            localStorage.setItem(CLAVE_WATCHDOG_SEG, s);
+        } catch {
+            /* ignore */
+        }
+        sincronizarTimeoutsCompartidos();
+        return v;
+    }
+
+    /** Hang watchdog + Validador POST: misma duración (ssSandboxWatchdogSeg). */
+    function hangTimeoutMs() {
+        return Math.max(30, watchdogSegundos()) * 1000;
+    }
+
+    function sincronizarTimeoutsCompartidos() {
+        const ms = hangTimeoutMs();
+        if (CONFIG.validador) CONFIG.validador.timeoutMs = ms;
+        return ms;
     }
 
     const claveClientes = () => {
@@ -808,7 +877,8 @@
             JSON.stringify(respuestaBase) +
             '}';
 
-        const timeoutMs = cfg.timeoutMs || 180000;
+        // Misma fuente que watchdog hang (dropdown / ssSandboxWatchdogSeg).
+        const timeoutMs = hangTimeoutMs();
         return await new Promise((resolve, reject) => {
             let listo = false;
             const timer = setTimeout(() => {
@@ -1619,10 +1689,7 @@
     }
 
     function watchdogMs() {
-        const cfg = CONFIG.paginaRota || {};
-        const multiplo = Math.max(1, Number(cfg.watchdogMultiploIntervalo) || 3);
-        const minSeg = Math.max(30, Number(cfg.watchdogMinSegundos) || 180);
-        return Math.max(minSeg, multiplo * intervaloSegundos()) * 1000;
+        return hangTimeoutMs();
     }
 
     function marcarProgreso(extra = {}) {
@@ -2038,6 +2105,29 @@
             pintar(v === 0 ? 'Soft máx: off (sin tope)' : `Soft máx: ${selectSoftMax.value}`);
         };
 
+        const labelWatchdog = document.createElement('label');
+        labelWatchdog.style.cssText =
+            'display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#333';
+        labelWatchdog.textContent = 'Timeout';
+        labelWatchdog.title = 'Watchdog hang + Validador POST (3 / 6 / 10 min)';
+        const selectWatchdog = document.createElement('select');
+        selectWatchdog.style.cssText = estiloBtn + ';max-width:90px';
+        selectWatchdog.title = 'Hang + Validador timeout compartido';
+        const watchdogLabels = { 180: '3 min', 360: '6 min', 600: '10 min' };
+        for (const seg of WATCHDOG_PRESETS_SEG) {
+            selectWatchdog.appendChild(new Option(watchdogLabels[seg], String(seg)));
+        }
+        selectWatchdog.value = String(watchdogSegundos());
+        selectWatchdog.onchange = () => {
+            const v = persistirWatchdogSegundos(selectWatchdog.value);
+            selectWatchdog.value = String(v);
+            if (leerEstado().activo) iniciarWatchdog();
+            pintar(
+                `Timeout: ${watchdogLabels[v] || v + 's'} (watchdog+Validador ${v}s)`,
+            );
+        };
+        labelWatchdog.appendChild(selectWatchdog);
+
         refrescarBoton = () => {
             boton.textContent = leerEstado().activo ? 'Detener' : 'Iniciar';
         };
@@ -2088,6 +2178,7 @@
             selectCola,
             selectIntervalo,
             selectSoftMax,
+            labelWatchdog,
         );
         $panel.append(titulo, $estado, $blobEstado, botones, bloqueBlob);
         document.body.appendChild($panel);
@@ -2098,9 +2189,10 @@
     // ─── Arranque ────────────────────────────────────────────────────────────
 
     instalarHookValidador();
+    sincronizarTimeoutsCompartidos();
     crearPanel();
     log(
-        `sandbox 2.0.11 · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+        `sandbox 2.0.12 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();

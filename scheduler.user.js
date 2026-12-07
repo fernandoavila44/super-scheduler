@@ -1,36 +1,36 @@
 // ==UserScript==
-// @name         Super Scheduler (sandbox)
+// @name         Super Scheduler (jarvis)
 // @namespace    super-scheduler
-// @version      2.0.11-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout Validador 180s. Health-check + watchdog (mín 180s).
+// @version      2.1.5-jarvis
+// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · buffer audit · timeout compartido watchdog+Validador 3/6/10 min (default 6) · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        unsafeWindow
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
-// @downloadURL  https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
-// @updateURL    https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
+// @connect      127.0.0.1
+// @connect      localhost
+// @connect      192.168.40.5
+// @downloadURL  https://github.com/fernandoavila44/super-scheduler/raw/jarvis/scheduler.user.js
+// @updateURL    https://github.com/fernandoavila44/super-scheduler/raw/jarvis/scheduler.user.js
 // ==/UserScript==
 //
-// sandbox = POST (nueva vía). master = oficial con clics (no tocar desde aquí).
+// jarvis-only: poll API local (vigilante hace Horas). No Soft/intervalo UI. No Fechas/Horas en agendador.
 //
 
 (function () {
     'use strict';
 
     const CLIENTES_INICIALES = [];
+    const TITULO_PAGINA_ORIGINAL = document.title || 'Agendamiento';
 
     const CONFIG = {
         urlInicio: 'https://agendamiento.dian.gov.co',
 
-        reintento: {
-            softMaxSeguidos: 20,
-            // 0 = sin tope (no recargar por soft consecutivos)
-            softMaxOpciones: [0, 10, 20, 30, 50, 100],
-        },
-
-        // Página DIAN rota (JS=HTML / jQuery caído, Detener sin ciclo):
+        // Página DIAN rota (JS=HTML / jQuery caído):
         // 1) health-check antes del POST (solo jQuery.ajax; Sys NO es obligatorio)
         // 2) watchdog si activo sin progreso → recarga
         paginaRota: {
@@ -38,10 +38,9 @@
             healthReintentos: 8,
             healthEsperaMs: 1000,
             watchdog: true,
-            // umbral = max(minSegundos, multiplo × intervalo)
-            // 180s: el POST de crear cita en página congestionada puede superar ~90s.
-            watchdogMultiploIntervalo: 3,
-            watchdogMinSegundos: 180,
+            // 360s default: Creo/Reserva en página lenta puede superar 3 min.
+            // Panel dropdown 3/6/10 min (GM ssJarvisWatchdogSeg) override.
+            watchdogMinSegundos: 360,
             watchdogTickMs: 5000,
         },
 
@@ -52,8 +51,9 @@
             // Devoluciones
             categoriaCodigo: '13',
             tipoEspecialidadVirtual: '2',
-            // 180s: Creo/Reserva en página congestionada puede superar 60–90s.
-            timeoutMs: 180000,
+            // Misma fuente que watchdog hang: ssJarvisWatchdogSeg → watchdogSegundos().
+            // Valor inicial = default 6 min; sincronizarTimeoutsCompartidos() lo mantiene al día.
+            timeoutMs: 360000,
             infoServicioWeb:
                 'B6gSx1jrtrvdoc4pcVdirINR7P8xoQ5IklP9PrUAsdSdu1c9ImEmjsrph3zrOh2yK2z5itWhmB4PdKiUNylhmc7QST68YbrSbB7rlug+9ObO+ffBIbtuB6cLBt8jdJ5IoNOsM3N2DO3d6foQ/uT/NaynHzR/nuKnVHbpiQLJF2t7ee5AqkYf8QgWris6up9KXNUgOiu0H7+aHT5EQhhWTlC/PK4lCMRMRfhikcGgZNnQRnnf6EKbX/nT+47aVi7X5zgKiPkFAv3EtojQIpLPLKGBT4bOeEOH8HOcUh4waXoA94sYwTh3Qy44XCCf9cPiUUDIHmAON9flWg2DxgdR+3YTV+1KF1DlKJWccbLsT8/HAZ/RQuqZe5j+68FOooIco8PpHSoWeA06qhwM/sTkwQO0U5E769EJExRnVY/lPW0PS5ijcTmy9sisHimhjEZJ',
             blobEncriptado:
@@ -114,9 +114,18 @@
             proteccionAgendadoMs: 30 * 60 * 1000,
         },
 
-        intervaloSegundos: 30,
-        intervalosSegundos: [5, 10, 15, 30, 45, 60],
         segundosAntesDelSiguienteCliente: 0,
+
+        // Jarvis: vigilante publica slots en API local; este script solo Reserva→Creo.
+        // apiBase: misma PC → 127.0.0.1; otras PCs en LAN → IP de Fernando-PC.
+        // loteSize: N clientes en paralelo por ts (panel «Tamaño lote»; empty/invalid → 1).
+        jarvis: {
+            activo: true,
+            apiBase: 'http://192.168.40.5:8787',
+            pollMs: 250,
+            timeoutMs: 5000,
+            loteSize: 1,
+        },
 
         textosClienteConCita: [
             'El usuario excedió el número máximo de citas por día para el mismo servicio',
@@ -144,15 +153,148 @@
     const CLAVE_SHEET_URL = 'ssSheetUrl';
     const CLAVE_HOJA = 'ssSheetHoja';
     const CLAVE_COLA = 'ssSheetCola';
-    const CLAVE_INTERVALO = 'ssIntervaloSegundos';
-    const CLAVE_SOFT_MAX = 'ssSoftMaxSeguidos';
     const CLAVE_VALIDADOR_BLOB = 'ssValidadorBlob';
     const CLAVE_LOG = 'ssMonitorLog';
+    const CLAVE_JARVIS_TS = 'ssJarvisLastTs';
+    const CLAVE_LOTE = 'ssJarvisLote';
+    /** Watchdog hang timeout (segundos): GM_setValue preferido + localStorage fallback. */
+    const CLAVE_WATCHDOG_SEG = 'ssJarvisWatchdogSeg';
+    const WATCHDOG_PRESETS_SEG = [180, 360, 600];
+    /** Buffer audit local (Creo OK): GM_setValue preferido + localStorage fallback. */
+    const CLAVE_AGENDADOS_BUFFER = 'jarvisAgendadosBuffer';
 
-    let softSeguidos = 0;
+    /** @type {Record<string, string|number>} last consumed API ts per ciudad */
+    let jarvisLastTs = (() => {
+        try {
+            return JSON.parse(localStorage.getItem(CLAVE_JARVIS_TS) || '{}') || {};
+        } catch (_) {
+            return {};
+        }
+    })();
     let timerReintento = null;
     let timerWatchdog = null;
     let clienteActual = null;
+    /** Serializa lecturas/escrituras locales de clientes (lote paralelo). */
+    let colaEscrituraClientes = Promise.resolve();
+    function conLockClientes(fn) {
+        const corrida = colaEscrituraClientes.then(fn, fn);
+        colaEscrituraClientes = corrida.then(
+            () => undefined,
+            () => undefined,
+        );
+        return corrida;
+    }
+
+    /** ISO-like local time America/Bogota; fallback Date.now(). */
+    function tsLocalBogota() {
+        try {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'America/Bogota',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+            }).formatToParts(new Date());
+            const get = (t) => {
+                const p = parts.find((x) => x.type === t);
+                return p ? p.value : '';
+            };
+            const hh = get('hour') === '24' ? '00' : get('hour');
+            return `${get('year')}-${get('month')}-${get('day')}T${hh}:${get('minute')}:${get('second')}-05:00`;
+        } catch (_) {
+            return Date.now();
+        }
+    }
+
+    /** In-memory cache so parallel Creo OK paths don't clobber each other. */
+    let bufferAgendadosCache = null;
+
+    function leerBufferAgendadosDesdeStorage() {
+        try {
+            if (typeof GM_getValue === 'function') {
+                const raw = GM_getValue(CLAVE_AGENDADOS_BUFFER, '[]');
+                const parsed = typeof raw === 'string' ? JSON.parse(raw || '[]') : raw;
+                if (Array.isArray(parsed)) return parsed;
+            }
+        } catch (_) {
+            /* fall through */
+        }
+        try {
+            const parsed = JSON.parse(localStorage.getItem(CLAVE_AGENDADOS_BUFFER) || '[]');
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
+    function cargarBufferAgendados() {
+        if (!bufferAgendadosCache) bufferAgendadosCache = leerBufferAgendadosDesdeStorage();
+        return bufferAgendadosCache;
+    }
+
+    function guardarBufferAgendados(arr) {
+        const lista = Array.isArray(arr) ? arr : [];
+        bufferAgendadosCache = lista;
+        const json = JSON.stringify(lista);
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(CLAVE_AGENDADOS_BUFFER, json);
+        } catch (_) {
+            /* ignore */
+        }
+        try {
+            localStorage.setItem(CLAVE_AGENDADOS_BUFFER, json);
+        } catch (_) {
+            /* ignore */
+        }
+        return lista;
+    }
+
+    /**
+     * Append audit entry on Creo OK (sheetOk starts false; update after Sheet write).
+     * @returns {number} index in buffer
+     */
+    function appendBufferAgendado(entry) {
+        const arr = cargarBufferAgendados();
+        arr.push(entry);
+        guardarBufferAgendados(arr);
+        return arr.length - 1;
+    }
+
+    function actualizarBufferSheetOk(index, sheetOk) {
+        if (index == null || index < 0) return;
+        const arr = cargarBufferAgendados();
+        if (index >= arr.length) return;
+        arr[index] = { ...arr[index], sheetOk: !!sheetOk };
+        guardarBufferAgendados(arr);
+    }
+
+    function descargarBufferAgendadosJson() {
+        const arr = cargarBufferAgendados();
+        const blob = new Blob([JSON.stringify(arr, null, 2)], {
+            type: 'application/json',
+        });
+        const ts = tsLocalBogota();
+        const stamp =
+            typeof ts === 'number'
+                ? String(ts)
+                : String(ts).replace(/[:]/g, '-').slice(0, 19);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `jarvis-agendados-${stamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        return arr.length;
+    }
+
+    function limpiarBufferAgendados() {
+        guardarBufferAgendados([]);
+    }
+
     let configValidador = null;
     let origenBlobValidador = '';
     let hookValidadorListo = false;
@@ -168,27 +310,80 @@
     const nombreHoja = () => (CONFIG.sheet.hoja || localStorage.getItem(CLAVE_HOJA) || '').trim();
     const nombreCola = () => (localStorage.getItem(CLAVE_COLA) || '').trim();
 
-    function intervaloSegundos() {
-        const permitidos = CONFIG.intervalosSegundos || [5, 10, 15, 30, 45, 60];
-        const guardado = Number(localStorage.getItem(CLAVE_INTERVALO));
-        if (permitidos.includes(guardado)) return guardado;
-        const def = Number(CONFIG.intervaloSegundos) || 30;
-        return permitidos.includes(def) ? def : permitidos[0];
-    }
-    const intervaloMs = () => intervaloSegundos() * 1000;
-
-    function softMaxSeguidos() {
-        const rein = CONFIG.reintento || {};
-        const permitidos = rein.softMaxOpciones || [0, 10, 20, 30, 50, 100];
-        const raw = localStorage.getItem(CLAVE_SOFT_MAX);
-        if (raw === null || raw === '') {
-            const def = Number(rein.softMaxSeguidos) || 20;
-            return permitidos.includes(def) ? def : 20;
+    /** Tamaño lote: localStorage (o CONFIG.jarvis.loteSize). Empty/invalid → 1. */
+    function tamañoLote() {
+        let raw = localStorage.getItem(CLAVE_LOTE);
+        if (raw == null || String(raw).trim() === '') {
+            const cfg = CONFIG.jarvis && CONFIG.jarvis.loteSize;
+            raw = cfg == null ? '' : String(cfg);
         }
-        const guardado = Number(raw);
-        if (permitidos.includes(guardado)) return guardado;
-        const def = Number(rein.softMaxSeguidos) || 20;
-        return permitidos.includes(def) ? def : 20;
+        const n = Number(String(raw).trim());
+        if (!Number.isFinite(n) || n < 1) return 1;
+        return Math.min(50, Math.floor(n));
+    }
+
+    function watchdogDefaultSegundos() {
+        const cfg = CONFIG.paginaRota || {};
+        const n = Number(cfg.watchdogMinSegundos);
+        return Number.isFinite(n) && n >= 30 ? Math.floor(n) : 360;
+    }
+
+    /** Watchdog hang: GM (preferido) → localStorage → CONFIG default (360). Solo presets 180/360/600. */
+    function watchdogSegundos() {
+        let raw = null;
+        try {
+            if (typeof GM_getValue === 'function') {
+                const gm = GM_getValue(CLAVE_WATCHDOG_SEG, '');
+                if (gm != null && String(gm).trim() !== '') raw = String(gm).trim();
+            }
+        } catch {
+            /* ignore */
+        }
+        if (raw == null || raw === '') {
+            try {
+                const ls = localStorage.getItem(CLAVE_WATCHDOG_SEG);
+                if (ls != null && String(ls).trim() !== '') raw = String(ls).trim();
+            } catch {
+                /* ignore */
+            }
+        }
+        if (raw == null || raw === '') return watchdogDefaultSegundos();
+        const n = Number(raw);
+        if (!Number.isFinite(n) || !WATCHDOG_PRESETS_SEG.includes(Math.floor(n))) {
+            return watchdogDefaultSegundos();
+        }
+        return Math.floor(n);
+    }
+
+    function persistirWatchdogSegundos(seg) {
+        const n = Number(seg);
+        const v = WATCHDOG_PRESETS_SEG.includes(Math.floor(n))
+            ? Math.floor(n)
+            : watchdogDefaultSegundos();
+        const s = String(v);
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(CLAVE_WATCHDOG_SEG, s);
+        } catch {
+            /* ignore */
+        }
+        try {
+            localStorage.setItem(CLAVE_WATCHDOG_SEG, s);
+        } catch {
+            /* ignore */
+        }
+        sincronizarTimeoutsCompartidos();
+        return v;
+    }
+
+    /** Hang watchdog + Validador POST: misma duración (ssJarvisWatchdogSeg). */
+    function hangTimeoutMs() {
+        return Math.max(30, watchdogSegundos()) * 1000;
+    }
+
+    function sincronizarTimeoutsCompartidos() {
+        const ms = hangTimeoutMs();
+        if (CONFIG.validador) CONFIG.validador.timeoutMs = ms;
+        return ms;
     }
 
     const claveClientes = () => {
@@ -808,7 +1003,8 @@
             JSON.stringify(respuestaBase) +
             '}';
 
-        const timeoutMs = cfg.timeoutMs || 180000;
+        // Misma fuente que watchdog hang (dropdown / ssJarvisWatchdogSeg).
+        const timeoutMs = hangTimeoutMs();
         return await new Promise((resolve, reject) => {
             let listo = false;
             const timer = setTimeout(() => {
@@ -1152,106 +1348,136 @@
         );
     }
 
-    async function postHorasParaFecha(cola, tipoCliente, fechaElegida) {
-        const cfg = CONFIG.validador || {};
-        const recurso = cfg.recurso || 'CitasDIAN';
-        const tipoVirt = String(cfg.tipoEspecialidadVirtual || '2');
-        const tipo = String(tipoCliente || '1');
-        const citaHoras = plantillaCita(tipo, tipoVirt);
-        citaHoras.Cola = {
-            IdEspecialidad: Number(cola.IdEspecialidad),
-            Nombre: cola.Nombre || null,
-        };
-        citaHoras.Fecha = fechaElegida;
-
-        const rHoras = await postValidadorValidar({
-            Fuente: 'Validador',
-            Encontrado: false,
-            DetalleAdicional: 'manejadorEncontroHoras',
-            ObjetosEncontrados: [JSON.stringify(citaHoras)],
-            Recurso: recurso,
-        });
-        if (!rHoras.Encontrado) {
-            throw new SinCupo('Horas: ' + (rHoras.DetalleAdicional || 'sin cupo'));
-        }
-        const slots = listaDesdeObjetosEncontrados(rHoras).filter(
-            (h) => h && h.IdentificadoresAgendas && h.HoraAgenda,
+    function jarvisApiBase() {
+        return String((CONFIG.jarvis && CONFIG.jarvis.apiBase) || 'http://127.0.0.1:8787').replace(
+            /\/+$/,
+            '',
         );
-        if (!slots.length) throw new SinCupo('sin horas disponibles');
-        return slots;
     }
 
-    async function consultarFechasFallback(cola, tipoCliente) {
-        const cfg = CONFIG.validador || {};
-        const recurso = cfg.recurso || 'CitasDIAN';
-        const token = tokenInfo();
-        const tipoVirt = String(cfg.tipoEspecialidadVirtual || '2');
-        const tipo = String(tipoCliente || '1');
-
-        const citaFechas = plantillaCita(tipo, tipoVirt);
-        citaFechas.Cola = {
-            IdEspecialidad: Number(cola.IdEspecialidad),
-            Nombre: cola.Nombre || null,
-        };
-
-        const rFechas = await postValidadorValidar({
-            Fuente: 'Validador',
-            Encontrado: false,
-            DetalleAdicional: 'manejadorEncontroFechas',
-            ObjetosEncontrados: [JSON.stringify(citaFechas), token, true],
-            Recurso: recurso,
-        });
-        if (!rFechas.Encontrado) {
-            throw new SinCupo('Fechas: ' + (rFechas.DetalleAdicional || 'sin cupo'));
-        }
-
-        const fechas = listaDesdeObjetosEncontrados(rFechas)
-            .map((x) => (typeof x === 'string' ? x : x && x.Fecha))
-            .filter(Boolean);
-        if (!fechas.length) throw new SinCupo('Fechas vacías');
-
-        const hoy = ymdHoyBogota();
-        const fechaFutura = fechas.find((f) => {
-            const ymd = ymdDeIsoCita(f);
-            return ymd && ymd > hoy;
-        });
-        if (!fechaFutura) {
-            throw new SinCupo(
-                'sin fechas posteriores a hoy (' +
-                    hoy +
-                    '); disponibles: ' +
-                    fechas.map(ymdDeIsoCita).join(', '),
-            );
-        }
-        if (ymdDeIsoCita(fechas[0]) !== ymdDeIsoCita(fechaFutura)) {
-            log(
-                `Fecha fallback: se omite hoy/pasado; se usa ${ymdDeIsoCita(fechaFutura)} (hoy Bogotá=${hoy})`,
-            );
-        }
-
-        const fechaElegida = fechaIsoParaHoras(fechaFutura);
-        const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
-        return { fechas, fechaConsultada: fechaElegida, slots };
+    function jarvisPollMs() {
+        return Math.max(50, Number((CONFIG.jarvis && CONFIG.jarvis.pollMs) || 250));
     }
 
-    async function consultarFechasHoras(cola, tipoCliente) {
-        const fechaElegida = FECHA_ISO_HORAS_CACHE;
-        log(`Horas directo con fecha hábil cacheada ${fechaElegida} (sin POST Fechas)`);
+    function persistirJarvisTs() {
         try {
-            const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
-            return {
-                fechas: [fechaElegida],
-                fechaConsultada: fechaElegida,
-                slots,
-            };
-        } catch (e) {
-            if (!esSinCupo(e)) throw e;
-            log(
-                'Horas vacío/falló con fecha cacheada → fallback Fechas: ' +
-                    ((e && e.message) || e),
-            );
-            return await consultarFechasFallback(cola, tipoCliente);
+            localStorage.setItem(CLAVE_JARVIS_TS, JSON.stringify(jarvisLastTs));
+        } catch (_) {
+            /* ignore */
         }
+    }
+
+    function gmGetJson(url, timeoutMs) {
+        return new Promise((resolve, reject) => {
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                reject(new Error('falta GM_xmlhttpRequest'));
+                return;
+            }
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                timeout: timeoutMs || 5000,
+                anonymous: true,
+                onload: (res) => {
+                    if (res.status === 404) {
+                        resolve(null);
+                        return;
+                    }
+                    if (res.status < 200 || res.status >= 300) {
+                        reject(new Error('Jarvis API HTTP ' + res.status));
+                        return;
+                    }
+                    try {
+                        resolve(JSON.parse(res.responseText));
+                    } catch (e) {
+                        reject(e);
+                    }
+                },
+                onerror: () => reject(new Error('Jarvis API red')),
+                ontimeout: () => reject(new Error('Jarvis API timeout')),
+            });
+        });
+    }
+
+    function ciudadClaveParaJarvis(cliente, cola) {
+        const hoja = nombreHoja();
+        const desdeHoja = claveCiudadDesdeTexto(hoja);
+        if (desdeHoja) return desdeHoja;
+        const preferida = textoCiudadPreferida(cliente);
+        const desdePref = claveCiudadDesdeTexto(preferida);
+        if (desdePref) return desdePref;
+        if (cola && cola.origen && String(cola.origen).indexOf('mapa:') === 0) {
+            return String(cola.origen).slice(6);
+        }
+        return claveCiudadDesdeTexto((cola && cola.Nombre) || '') || 'bogota';
+    }
+
+    /**
+     * Poll GET /slots?ciudad= until a payload with new ts and non-empty slots,
+     * or until script detenido. Returns { fechaConsultada, slots, ts }.
+     */
+    async function esperarSlotsJarvis(ciudadKey) {
+        const cfg = CONFIG.jarvis || {};
+        const pollMs = jarvisPollMs();
+        const timeoutMs = Number(cfg.timeoutMs) || 5000;
+        const base = jarvisApiBase();
+        const url = base + '/slots?ciudad=' + encodeURIComponent(ciudadKey);
+        let polls = 0;
+
+        while (true) {
+            if (!leerEstado().activo) throw new FinCola('detenido mientras poll Jarvis');
+            polls += 1;
+            let payload = null;
+            try {
+                payload = await gmGetJson(url, timeoutMs);
+            } catch (e) {
+                if (polls === 1 || polls % 40 === 0) {
+                    log('Jarvis poll ERR: ' + ((e && e.message) || e));
+                }
+                await new Promise((r) => setTimeout(r, pollMs));
+                continue;
+            }
+
+            if (payload && Array.isArray(payload.slots) && payload.slots.length) {
+                const ts = payload.ts;
+                const prev = jarvisLastTs[ciudadKey];
+                // Solo ignora ts ya consumidos tras Creo OK (si Reserva falla, reintenta mismo ts).
+                if (ts != null && String(ts) !== String(prev)) {
+                    const slots = payload.slots.filter(
+                        (h) => h && h.IdentificadoresAgendas && h.HoraAgenda,
+                    );
+                    if (slots.length) {
+                        const fecha =
+                            payload.fecha ||
+                            FECHA_ISO_HORAS_CACHE ||
+                            fechaIsoParaHoras(siguienteDiaHabilColombiaYmd(ymdHoyBogota()));
+                        log(
+                            `Jarvis hit ${ciudadKey} ts=${ts} slots=${slots.length} (polls=${polls})`,
+                        );
+                        return {
+                            fechas: [fecha],
+                            fechaConsultada: fecha,
+                            slots,
+                            ts,
+                        };
+                    }
+                }
+            }
+
+            if (polls === 1 || polls % 40 === 0) {
+                pintar(
+                    `Jarvis poll ${ciudadKey}… (${polls}, ~${pollMs}ms) API ${base}`,
+                );
+                marcarProgreso();
+            }
+            await new Promise((r) => setTimeout(r, pollMs));
+        }
+    }
+
+    async function obtenerSlotsParaCiclo(cliente, cola) {
+        const ciudadKey = ciudadClaveParaJarvis(cliente, cola);
+        pintar('Jarvis: esperando slots API (' + ciudadKey + ')…');
+        return await esperarSlotsJarvis(ciudadKey);
     }
 
     function usuarioDesdeCliente(cliente) {
@@ -1275,10 +1501,8 @@
         };
     }
 
-    async function reservarYCrear(cliente, cola, fechaIso, slot) {
+    function citaBaseDesdeSlot(cliente, cola, fechaIso, slot) {
         const cfg = CONFIG.validador || {};
-        const recurso = cfg.recurso || 'CitasDIAN';
-        const token = tokenInfo();
         const tipoVirt = String(cfg.tipoEspecialidadVirtual || '2');
         const cita = plantillaCita(cliente.tipoPersona || '1', tipoVirt);
         cita.Cola = {
@@ -1287,8 +1511,18 @@
         };
         cita.Fecha = fechaIso;
         cita.Hora = slot.HoraAgenda;
+        // Misma lista GUID del slot para cada Reserva del lote (no repartir GUIDs).
         cita.IdAgenda = slot.IdentificadoresAgendas;
         cita.UsuarioCliente = usuarioDesdeCliente(cliente);
+        return cita;
+    }
+
+    /** Reserva → AgendaDisponibleId propio del cliente. No hace Creo. */
+    async function hacerReserva(cliente, cola, fechaIso, slot) {
+        const cfg = CONFIG.validador || {};
+        const recurso = cfg.recurso || 'CitasDIAN';
+        const token = tokenInfo();
+        const cita = citaBaseDesdeSlot(cliente, cola, fechaIso, slot);
 
         const rReserva = await postValidadorValidar({
             Fuente: 'Validador',
@@ -1306,9 +1540,31 @@
         const reservaObj = deserializarObjValidador(
             (rReserva.ObjetosEncontrados && rReserva.ObjetosEncontrados[0]) || null,
         );
-        if (reservaObj && reservaObj.AgendaDisponibleId) {
-            cita.IdAgenda = reservaObj.AgendaDisponibleId;
+        const agendaId =
+            (reservaObj && reservaObj.AgendaDisponibleId) || cita.IdAgenda;
+        if (!agendaId) {
+            throw new ErrorAgendamiento(
+                'Reserva: sin AgendaDisponibleId',
+                'sin AgendaDisponibleId',
+            );
         }
+        return {
+            cliente,
+            agendaId,
+            citaPayload: { ...cita, IdAgenda: agendaId },
+        };
+    }
+
+    /** Creo con el AgendaDisponibleId de ESE cliente (no mezclar entre pipelines). */
+    async function hacerCreo(reservaOk, slot, fechaIso) {
+        const cfg = CONFIG.validador || {};
+        const recurso = cfg.recurso || 'CitasDIAN';
+        const token = tokenInfo();
+        const cita = {
+            ...reservaOk.citaPayload,
+            IdAgenda: reservaOk.agendaId,
+            UsuarioCliente: usuarioDesdeCliente(reservaOk.cliente),
+        };
 
         const rCreo = await postValidadorValidar({
             Fuente: 'Validador',
@@ -1331,7 +1587,174 @@
             fechaSheet: fechaLimpiaParaSheet(fechaIso),
             hora: horaLimpiaParaSheet(slot),
             idAgenda: cita.IdAgenda,
+            cliente: reservaOk.cliente,
         };
+    }
+
+    async function reservarYCrear(cliente, cola, fechaIso, slot) {
+        const reservaOk = await hacerReserva(cliente, cola, fechaIso, slot);
+        return await hacerCreo(reservaOk, slot, fechaIso);
+    }
+
+    /**
+     * Lote paralelo: N Reservas (mismo GUID list) → N Creos (cada uno con su
+     * AgendaDisponibleId). Sheet se escribe por cliente al terminar SU Creo.
+     * @returns {{ oks: number, fallos: number, msgs: string[] }}
+     */
+    async function reservarYCrearLote(lote, cola, fechaIso, slot) {
+        const n = lote.length;
+        pintar(`Reserva×${n} en paralelo…`);
+        const reservaSettled = await Promise.allSettled(
+            lote.map((c) => hacerReserva(c, cola, fechaIso, slot)),
+        );
+
+        const listosCreo = [];
+        let fallos = 0;
+        const msgs = [];
+
+        for (let i = 0; i < n; i++) {
+            const cliente = lote[i];
+            const settled = reservaSettled[i];
+            if (settled.status === 'fulfilled') {
+                listosCreo.push(settled.value);
+                continue;
+            }
+            fallos += 1;
+            const e = settled.reason;
+            clienteActual = cliente;
+            if (esClienteConCita(e)) {
+                log(`Reserva ${cliente.cedula}: con cita — ${e.message}`);
+                await marcarAgendado({
+                    date: '',
+                    hour: '',
+                    detalle: e.message || 'cliente con cita',
+                    cliente,
+                });
+                msgs.push(`${cliente.cedula}: con cita`);
+            } else if (esErrorAgendamiento(e)) {
+                log(`Reserva ${cliente.cedula}: ${e.message}`);
+                await marcarSoloDetalle(e.detalle || e.message, cliente);
+                msgs.push(`${cliente.cedula}: Reserva fail`);
+            } else {
+                log(`Reserva ${cliente.cedula}: ${((e && e.message) || e)}`);
+                await marcarSoloDetalle(String((e && e.message) || e || 'Reserva error'), cliente);
+                msgs.push(`${cliente.cedula}: Reserva err`);
+            }
+        }
+
+        if (!listosCreo.length) {
+            return { oks: 0, fallos, msgs, algunaReservaOk: false };
+        }
+
+        pintar(`Creo×${listosCreo.length} en paralelo…`);
+
+        const creoSettled = await Promise.allSettled(
+            listosCreo.map((reservaOk) =>
+                (async () => {
+                    const cliente = reservaOk.cliente;
+                    clienteActual = cliente;
+                    try {
+                        const cita = await hacerCreo(reservaOk, slot, fechaIso);
+                        const fechaSheet =
+                            cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha);
+                        const fechaHora = [fechaSheet, cita.hora]
+                            .filter(Boolean)
+                            .join(' ')
+                            .trim();
+                        // Audit buffer: Creo OK → append before/alongside Sheet write.
+                        const bufIdx = appendBufferAgendado({
+                            tsLocal: tsLocalBogota(),
+                            cedula: cliente.cedula,
+                            ciudad: nombreHoja(),
+                            cola: nombreCola() || (cola && cola.Nombre) || '',
+                            cita: cita.codigoCita,
+                            fechaHora,
+                            sheetOk: false,
+                        });
+                        const sheetRes = await marcarAgendado({
+                            date: fechaSheet,
+                            hour: cita.hora,
+                            name: `${cliente.nombre} ${cliente.apellido}`.trim(),
+                            email: cliente.email,
+                            cliente,
+                        });
+                        let sheetOkFinal = !!(sheetRes && sheetRes.sheetOk);
+                        if (!sheetOkFinal) {
+                            log(
+                                'AVISO: cita DIAN OK pero Sheet no confirmó true — se reintentará escribir',
+                            );
+                            try {
+                                await actualizarClienteSheetConReintentos({
+                                    cedula: cliente.cedula,
+                                    date: fechaSheet,
+                                    hour: cita.hora,
+                                    name: `${cliente.nombre} ${cliente.apellido}`.trim(),
+                                    email: cliente.email,
+                                    scheduled: true,
+                                    detalle:
+                                        'Cita DIAN OK ' +
+                                        cita.codigoCita +
+                                        '; Sheet falló al marcar: ' +
+                                        (sheetRes.error || ''),
+                                });
+                                sheetOkFinal = true;
+                            } catch (e2) {
+                                log(
+                                    'Sheet aún falló tras OK DIAN: ' +
+                                        ((e2 && e2.message) || e2),
+                                );
+                                sheetOkFinal = false;
+                            }
+                        }
+                        actualizarBufferSheetOk(bufIdx, sheetOkFinal);
+                        const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${fechaSheet || ''} · ${cliente.cedula}`;
+                        log('OK ' + msg);
+                        celebracionExito(msg);
+                        return { ok: true, msg };
+                    } catch (e) {
+                        if (esClienteConCita(e)) {
+                            log(`Creo ${cliente.cedula}: con cita — ${e.message}`);
+                            await marcarAgendado({
+                                date: '',
+                                hour: '',
+                                detalle: e.message || 'cliente con cita',
+                                cliente,
+                            });
+                            return { ok: false, msg: `${cliente.cedula}: con cita (Creo)` };
+                        }
+                        if (esErrorAgendamiento(e)) {
+                            log(`Creo ${cliente.cedula}: ${e.message}`);
+                            await marcarSoloDetalle(e.detalle || e.message, cliente);
+                            return { ok: false, msg: `${cliente.cedula}: Creo fail` };
+                        }
+                        log(`Creo ${cliente.cedula}: ${((e && e.message) || e)}`);
+                        await marcarSoloDetalle(
+                            String((e && e.message) || e || 'Creo error'),
+                            cliente,
+                        );
+                        return { ok: false, msg: `${cliente.cedula}: Creo err` };
+                    }
+                })(),
+            ),
+        );
+
+        let oks = 0;
+        for (let i = 0; i < creoSettled.length; i++) {
+            const s = creoSettled[i];
+            if (s.status === 'fulfilled' && s.value && s.value.ok) {
+                oks += 1;
+                if (s.value.msg) msgs.push(s.value.msg);
+            } else {
+                fallos += 1;
+                const msg =
+                    (s.status === 'fulfilled' && s.value && s.value.msg) ||
+                    (s.reason && s.reason.message) ||
+                    'Creo err';
+                msgs.push(msg);
+            }
+        }
+
+        return { oks, fallos, msgs, algunaReservaOk: true };
     }
 
     // ─── Errores de control ──────────────────────────────────────────────────
@@ -1376,37 +1799,47 @@
 
     // ─── Agendado / alarma ───────────────────────────────────────────────────
 
-    async function marcarAgendado({ date, hour, name, email, detalle } = {}) {
-        const clientes = cargarClientes();
-        const cedula = clienteActual && clienteActual.cedula;
+    async function marcarAgendado({ date, hour, name, email, detalle, cliente } = {}) {
+        const ref = cliente || clienteActual;
+        const cedula = ref && ref.cedula;
         if (cedula == null) return { sheetOk: false };
-        const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
-        if (idx < 0) return { sheetOk: false };
-        const prev = clientes[idx];
         const dateSheet = date || '';
         const hourSheet = hour || '';
-        clientes[idx] = {
-            ...prev,
-            scheduled: true,
-            detalle: detalle !== undefined ? detalle : prev.detalle || '',
-            cita: {
-                fecha: dateSheet,
-                hora: hourSheet,
-                tramite: textoCiudadPreferida(prev),
-                agendadoEn: new Date().toISOString(),
-            },
-            name: name || prev.nombre,
-            email: email || prev.email,
-        };
-        guardarClientes(clientes);
+        let prevNombre = '';
+        let prevEmail = '';
+        let encontrado = false;
+        await conLockClientes(() => {
+            const clientes = cargarClientes();
+            const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
+            if (idx < 0) return;
+            encontrado = true;
+            const prev = clientes[idx];
+            prevNombre = prev.nombre || '';
+            prevEmail = prev.email || '';
+            clientes[idx] = {
+                ...prev,
+                scheduled: true,
+                detalle: detalle !== undefined ? detalle : prev.detalle || '',
+                cita: {
+                    fecha: dateSheet,
+                    hora: hourSheet,
+                    tramite: textoCiudadPreferida(prev),
+                    agendadoEn: new Date().toISOString(),
+                },
+                name: name || prev.nombre,
+                email: email || prev.email,
+            };
+            guardarClientes(clientes);
+        });
+        if (!encontrado) return { sheetOk: false };
         if (!(CONFIG.sheet.activo && urlSheet())) return { sheetOk: true };
         try {
             const payload = {
                 cedula,
                 date: dateSheet,
                 hour: hourSheet,
-                name: name || prev.nombre || '',
-                email: email || prev.email || '',
+                name: name || prevNombre || '',
+                email: email || prevEmail || '',
                 scheduled: true,
             };
             if (detalle !== undefined) payload.detalle = detalle;
@@ -1419,21 +1852,29 @@
     }
 
     /** Solo escribe columna detalle (no marca scheduled). */
-    async function marcarSoloDetalle(detalle) {
-        const cedula = clienteActual && clienteActual.cedula;
+    async function marcarSoloDetalle(detalle, cliente) {
+        const ref = cliente || clienteActual;
+        const cedula = ref && ref.cedula;
         if (cedula == null || detalle == null) return;
-        const clientes = cargarClientes();
-        const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
-        if (idx >= 0) {
-            clientes[idx] = { ...clientes[idx], detalle: String(detalle) };
-            guardarClientes(clientes);
-        }
+        await conLockClientes(() => {
+            const clientes = cargarClientes();
+            const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
+            if (idx >= 0) {
+                clientes[idx] = { ...clientes[idx], detalle: String(detalle) };
+                guardarClientes(clientes);
+            }
+        });
         if (!(CONFIG.sheet.activo && urlSheet())) return;
         try {
             await actualizarClienteSheetConReintentos({ cedula, detalle: String(detalle) });
         } catch (e) {
             log('Sheet detalle falló: ' + ((e && e.message) || e));
         }
+    }
+
+    function restaurarTituloPagina(fallback) {
+        pararTitulo();
+        document.title = fallback || TITULO_PAGINA_ORIGINAL;
     }
 
     function detener(mensaje, opts = {}) {
@@ -1445,6 +1886,12 @@
         guardarEstado({ activo: false, ejecutando: false, ultimo: mensaje });
         pintar(mensaje, true);
         refrescarBoton();
+        // Stop never leaves "*** CUPOS ***"; restore page title or set Jarvis detenido.
+        if (opts.titulo === false || opts.sonido === false) {
+            restaurarTituloPagina(opts.tituloTexto || 'Jarvis detenido');
+            if (opts.sonido !== false) alarma(mensaje, { ...opts, titulo: false });
+            return;
+        }
         alarma(mensaje, opts);
     }
 
@@ -1500,11 +1947,7 @@
     /** Notifica cita agendada: título + sonido victoria (sin loop). */
     function celebracionExito(cuerpo) {
         pararTitulo();
-        const original = document.title.includes('CUPOS')
-            ? 'Agendamiento'
-            : document.title.includes('CITA OK')
-              ? 'Agendamiento'
-              : document.title;
+        const original = TITULO_PAGINA_ORIGINAL;
         document.title = '*** CITA OK ***';
         let on = true;
         const idTitulo = setInterval(() => {
@@ -1521,7 +1964,7 @@
         }
     }
 
-    /** Alarma urgente (bips en loop). No usar para éxito de cita. */
+    /** Alarma urgente (bips en loop). No usar para éxito de cita ni para Detener. */
     function alarma(cuerpo, opts = {}) {
         const conSonido = opts.sonido !== false;
         const conTitulo = opts.titulo !== false;
@@ -1529,11 +1972,12 @@
 
         if (conTitulo) {
             pararTitulo();
-            const original = document.title.includes('CUPOS') ? 'Agendamiento' : document.title;
-            document.title = '*** CUPOS ***';
+            const original = TITULO_PAGINA_ORIGINAL;
+            const tituloAlarma = opts.tituloTexto || 'Jarvis';
+            document.title = '*** ' + tituloAlarma + ' ***';
             let on = true;
             const idTitulo = setInterval(() => {
-                document.title = (on = !on) ? '*** CUPOS ***' : original;
+                document.title = (on = !on) ? '*** ' + tituloAlarma + ' ***' : original;
             }, 800);
             pararTitulo = () => {
                 clearInterval(idTitulo);
@@ -1619,10 +2063,7 @@
     }
 
     function watchdogMs() {
-        const cfg = CONFIG.paginaRota || {};
-        const multiplo = Math.max(1, Number(cfg.watchdogMultiploIntervalo) || 3);
-        const minSeg = Math.max(30, Number(cfg.watchdogMinSegundos) || 180);
-        return Math.max(minSeg, multiplo * intervaloSegundos()) * 1000;
+        return hangTimeoutMs();
     }
 
     function marcarProgreso(extra = {}) {
@@ -1683,28 +2124,26 @@
         // Mantener activo para retomar tras reload; limpiar ejecutando trabado.
         guardarEstado({
             ejecutando: false,
-            reintentoSoft: false,
             proximo: 0,
             ultimoProgresoAt: Date.now(),
         });
         location.href = CONFIG.urlInicio;
     }
 
-    function programarSiguiente(esperaMs = intervaloMs(), { soft = false } = {}) {
+    function esperaReintentoMs() {
+        return Math.max(500, jarvisPollMs() * 2);
+    }
+
+    function programarSiguiente(esperaMs = esperaReintentoMs()) {
         if (timerReintento) clearTimeout(timerReintento);
         marcarProgreso({
             activo: true,
             ejecutando: false,
-            reintentoSoft: !!soft,
             proximo: Date.now() + esperaMs,
         });
         iniciarWatchdog();
-        timerReintento = setTimeout(() => ejecutarCiclo({ soft }), esperaMs);
-        pintar(
-            soft
-                ? `Reintento soft en ${Math.round(esperaMs / 1000)}s…`
-                : `Siguiente ciclo en ${Math.round(esperaMs / 1000)}s…`,
-        );
+        timerReintento = setTimeout(() => ejecutarCiclo(), esperaMs);
+        pintar(`Siguiente ciclo en ${Math.round(esperaMs / 1000)}s…`);
     }
 
     async function ejecutarCiclo() {
@@ -1742,73 +2181,65 @@
                 throw new SinCupo('ningún pendiente con cédula para POST');
             }
 
-            const cliente = listos[0];
-            clienteActual = cliente;
+            const nLote = tamañoLote();
+            const lote = listos.slice(0, nLote);
+            clienteActual = lote[0];
             const maskCel =
                 (CONFIG.validador &&
                     CONFIG.validador.mascaraPii &&
                     CONFIG.validador.mascaraPii.celular) ||
                 '3000056';
             log(
-                `Cliente ${cliente.cedula} · cel máscara=${maskCel} · tipo=${cliente.tipoPersona} · PII fija`,
+                `Lote ${lote.length}/${nLote} · cédulas=${lote.map((c) => c.cedula).join(',')} · cel máscara=${maskCel} · PII fija`,
             );
 
             pintar('Resolviendo cola…');
-            const cola = await resolverColaPorTramite(cliente);
+            // Misma cola (ciudad hoja + selección) para todo el lote.
+            const cola = await resolverColaPorTramite(lote[0]);
             log(`Cola IdEspecialidad=${cola.IdEspecialidad} · ${cola.Nombre}`);
 
-            pintar('Consultando Horas…');
-            const { fechaConsultada, slots } = await consultarFechasHoras(
-                cola,
-                cliente.tipoPersona,
-            );
+            pintar('Jarvis: poll API…');
+            const slotsPack = await obtenerSlotsParaCiclo(lote[0], cola);
+            const { fechaConsultada, slots } = slotsPack;
+            const jarvisTs = slotsPack.ts;
             const slot = slots[0];
             log(
-                `Slot ${slot.Contenido || slot.HoraAgenda} → ${slot.IdentificadoresAgendas} (${slots.length} disponibles)`,
+                `Slot ${slot.Contenido || slot.HoraAgenda} → ${slot.IdentificadoresAgendas} (${slots.length} disponibles) · lote=${lote.length}`,
             );
 
-            pintar('Reserva → Creo…');
-            const cita = await reservarYCrear(cliente, cola, fechaConsultada, slot);
-            softSeguidos = 0;
+            const resultado = await reservarYCrearLote(
+                lote,
+                cola,
+                fechaConsultada,
+                slot,
+            );
 
-            const sheetRes = await marcarAgendado({
-                date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
-                hour: cita.hora,
-                name: `${cliente.nombre} ${cliente.apellido}`.trim(),
-                email: cliente.email,
-            });
-            if (!sheetRes.sheetOk) {
-                log('AVISO: cita DIAN OK pero Sheet no confirmó true — se reintentará escribir');
-                try {
-                    await actualizarClienteSheetConReintentos({
-                        cedula: cliente.cedula,
-                        date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
-                        hour: cita.hora,
-                        name: `${cliente.nombre} ${cliente.apellido}`.trim(),
-                        email: cliente.email,
-                        scheduled: true,
-                        detalle:
-                            'Cita DIAN OK ' +
-                            cita.codigoCita +
-                            '; Sheet falló al marcar: ' +
-                            (sheetRes.error || ''),
-                    });
-                } catch (e2) {
-                    log('Sheet aún falló tras OK DIAN: ' + ((e2 && e2.message) || e2));
-                }
+            // Consumir ts si hubo ≥1 Reserva OK (GUID usado). Si todas fallaron Reserva, reintentar mismo ts.
+            if (resultado.algunaReservaOk && jarvisTs != null) {
+                const ck = ciudadClaveParaJarvis(lote[0], cola);
+                jarvisLastTs[ck] = jarvisTs;
+                persistirJarvisTs();
             }
 
-            const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${cita.fechaSheet || ''} · ${cliente.cedula}`;
-            log('OK ' + msg);
-            celebracionExito(msg);
+            const resumen =
+                `Lote OK ${resultado.oks}/${lote.length}` +
+                (resultado.fallos ? ` · fail ${resultado.fallos}` : '');
+            log(resumen + (resultado.msgs.length ? ' · ' + resultado.msgs.join(' | ') : ''));
 
             const quedan = cargarClientes().filter((c) => !c.scheduled && clienteListoParaPost(c));
+            if (!leerEstado().activo) {
+                pintar(resumen + ' · detenido');
+                return;
+            }
             if (quedan.length) {
+                // Siguiente lote en el próximo ts nuevo (mismo ts ya consumido se salta en poll).
                 const espera = (CONFIG.segundosAntesDelSiguienteCliente || 0) * 1000;
-                pintar(msg + ` · quedan ${quedan.length}`, true);
-                programarSiguiente(Math.max(espera, 2000), { soft: false });
+                pintar(resumen + ` · quedan ${quedan.length} → poll próximo ts`, true);
+                programarSiguiente(
+                    Math.max(espera, resultado.algunaReservaOk ? 500 : esperaReintentoMs()),
+                );
             } else {
-                detener(msg + ' · cola completa', { sonido: false });
+                detener(resumen + ' · cola completa', { sonido: false });
             }
         } catch (e) {
             if (esFinCola(e)) {
@@ -1822,50 +2253,22 @@
                     hour: '',
                     detalle: e.message || 'cliente con cita',
                 });
-                softSeguidos = 0;
-                programarSiguiente(1000, { soft: false });
+                programarSiguiente(1000);
                 return;
             }
             if (esErrorAgendamiento(e)) {
                 log('Error agendamiento (sin marcar true): ' + e.message);
                 await marcarSoloDetalle(e.detalle || e.message);
-                softSeguidos += 1;
-                const softMax = softMaxSeguidos();
-                if (softMax > 0 && softSeguidos >= softMax) {
-                    softSeguidos = 0;
-                    recargarInicio('soft máx error agendamiento');
-                    return;
-                }
-                programarSiguiente(intervaloMs(), { soft: true });
+                programarSiguiente(esperaReintentoMs());
                 return;
             }
             if (esSinCupo(e)) {
-                softSeguidos += 1;
-                const softMax = softMaxSeguidos();
-                log(
-                    softMax > 0
-                        ? `Sin cupo (${softSeguidos}/${softMax}): ${e.message}`
-                        : `Sin cupo (${softSeguidos}/∞): ${e.message}`
-                );
-                // softMax 0 = sin tope de recarga por soft consecutivos
-                if (softMax > 0 && softSeguidos >= softMax) {
-                    softSeguidos = 0;
-                    recargarInicio('soft máx sin cupo');
-                    return;
-                }
-                programarSiguiente(intervaloMs(), { soft: true });
+                log('Sin cupo: ' + e.message);
+                programarSiguiente(esperaReintentoMs());
                 return;
             }
-            softSeguidos += 1;
-            const softMax = softMaxSeguidos();
-            log(`Error ciclo (${softSeguidos}): ${(e && e.message) || e}`);
-            // softMax 0 = sin tope de recarga por soft consecutivos
-            if (softMax > 0 && softSeguidos >= softMax) {
-                softSeguidos = 0;
-                recargarInicio('soft máx error');
-                return;
-            }
-            programarSiguiente(intervaloMs(), { soft: true });
+            log('Error ciclo: ' + ((e && e.message) || e));
+            programarSiguiente(esperaReintentoMs());
         } finally {
             guardarEstado({ ejecutando: false });
         }
@@ -1900,10 +2303,15 @@
             'border-radius:8px;padding:10px 12px;font:12px/1.4 system-ui,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.25);max-width:340px';
 
         const titulo = document.createElement('strong');
-        titulo.textContent = 'Super Scheduler · POST';
+        titulo.textContent = 'Super Scheduler · Jarvis';
 
         $estado = document.createElement('div');
         $estado.style.margin = '6px 0';
+
+        const $jarvisMeta = document.createElement('div');
+        $jarvisMeta.style.cssText = 'margin:0 0 6px;color:#555;font-size:11px';
+        $jarvisMeta.textContent =
+            'API ' + jarvisApiBase() + ' · poll ' + jarvisPollMs() + 'ms';
 
         const botones = document.createElement('div');
         botones.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
@@ -2011,31 +2419,88 @@
             pintar(v ? `Cola ${v}` : 'Cola: toda la hoja');
         };
 
-        const selectIntervalo = document.createElement('select');
-        selectIntervalo.style.cssText = estiloBtn + ';max-width:100px';
-        for (const segs of CONFIG.intervalosSegundos || [5, 10, 15, 30, 45, 60]) {
-            selectIntervalo.appendChild(new Option(`${segs} s`, String(segs)));
+        const labelLote = document.createElement('label');
+        labelLote.style.cssText =
+            'display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#333';
+        labelLote.textContent = 'Tamaño lote';
+        const inputLote = document.createElement('input');
+        inputLote.type = 'number';
+        inputLote.min = '1';
+        inputLote.max = '50';
+        inputLote.step = '1';
+        inputLote.title = 'Clientes en paralelo por ts (vacío/ inválido → 1)';
+        inputLote.style.cssText =
+            estiloBtn + ';width:52px;padding:4px 6px;text-align:center';
+        inputLote.value = String(tamañoLote());
+        const persistirLote = () => {
+            const raw = String(inputLote.value || '').trim();
+            if (raw === '') {
+                localStorage.removeItem(CLAVE_LOTE);
+                inputLote.value = '1';
+                pintar('Tamaño lote: 1');
+                return;
+            }
+            const n = Number(raw);
+            if (!Number.isFinite(n) || n < 1) {
+                localStorage.removeItem(CLAVE_LOTE);
+                inputLote.value = '1';
+                pintar('Tamaño lote inválido → 1');
+                return;
+            }
+            const v = Math.min(50, Math.floor(n));
+            localStorage.setItem(CLAVE_LOTE, String(v));
+            inputLote.value = String(v);
+            pintar(`Tamaño lote: ${v}`);
+        };
+        inputLote.onchange = persistirLote;
+        inputLote.onblur = persistirLote;
+        labelLote.appendChild(inputLote);
+
+        const labelWatchdog = document.createElement('label');
+        labelWatchdog.style.cssText =
+            'display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#333';
+        labelWatchdog.textContent = 'Timeout';
+        labelWatchdog.title = 'Watchdog hang + Validador POST (3 / 6 / 10 min)';
+        const selectWatchdog = document.createElement('select');
+        selectWatchdog.style.cssText = estiloBtn + ';max-width:90px';
+        selectWatchdog.title = 'Hang + Validador timeout compartido';
+        const watchdogLabels = { 180: '3 min', 360: '6 min', 600: '10 min' };
+        for (const seg of WATCHDOG_PRESETS_SEG) {
+            selectWatchdog.appendChild(new Option(watchdogLabels[seg], String(seg)));
         }
-        selectIntervalo.value = String(intervaloSegundos());
-        selectIntervalo.onchange = () => {
-            localStorage.setItem(CLAVE_INTERVALO, selectIntervalo.value);
-            pintar(`Reintento cada ${selectIntervalo.value}s.`);
+        selectWatchdog.value = String(watchdogSegundos());
+        selectWatchdog.onchange = () => {
+            const v = persistirWatchdogSegundos(selectWatchdog.value);
+            selectWatchdog.value = String(v);
+            if (leerEstado().activo) iniciarWatchdog();
+            pintar(
+                `Timeout: ${watchdogLabels[v] || v + 's'} (watchdog+Validador ${v}s)`,
+            );
+        };
+        labelWatchdog.appendChild(selectWatchdog);
+
+        const botonDescargarBuffer = document.createElement('button');
+        botonDescargarBuffer.textContent = 'Descargar JSON';
+        botonDescargarBuffer.title = 'Descargar buffer local de agendados (Creo OK)';
+        botonDescargarBuffer.style.cssText = estiloBtn;
+        botonDescargarBuffer.onclick = () => {
+            const n = descargarBufferAgendadosJson();
+            pintar(n ? `Buffer: ${n} entrada(s) descargada(s).` : 'Buffer vacío.');
         };
 
-        const selectSoftMax = document.createElement('select');
-        selectSoftMax.style.cssText = estiloBtn + ';max-width:110px';
-        for (const n of (CONFIG.reintento && CONFIG.reintento.softMaxOpciones) || [
-            0, 10, 20, 30, 50, 100,
-        ]) {
-            selectSoftMax.appendChild(
-                new Option(n === 0 ? 'Soft 0 (off)' : `Soft ${n}`, String(n))
-            );
-        }
-        selectSoftMax.value = String(softMaxSeguidos());
-        selectSoftMax.onchange = () => {
-            localStorage.setItem(CLAVE_SOFT_MAX, selectSoftMax.value);
-            const v = Number(selectSoftMax.value);
-            pintar(v === 0 ? 'Soft máx: off (sin tope)' : `Soft máx: ${selectSoftMax.value}`);
+        const botonLimpiarBuffer = document.createElement('button');
+        botonLimpiarBuffer.textContent = 'Limpiar buffer';
+        botonLimpiarBuffer.title = 'Borrar buffer local jarvisAgendadosBuffer';
+        botonLimpiarBuffer.style.cssText = estiloBtn;
+        botonLimpiarBuffer.onclick = () => {
+            const n = cargarBufferAgendados().length;
+            if (!n) {
+                pintar('Buffer ya vacío.');
+                return;
+            }
+            if (!window.confirm(`¿Limpiar buffer de agendados (${n})?`)) return;
+            limpiarBufferAgendados();
+            pintar('Buffer limpio.');
         };
 
         refrescarBoton = () => {
@@ -2048,32 +2513,29 @@
                     timerReintento = null;
                 }
                 pararWatchdog();
-                softSeguidos = 0;
                 pararAlarma();
                 guardarEstado({
                     activo: false,
                     ejecutando: false,
-                    reintentoSoft: false,
                     proximo: 0,
                 });
-                pintar('Detenido.');
+                restaurarTituloPagina('Jarvis detenido');
+                pintar('Jarvis detenido.');
             } else {
                 if (window.Notification && Notification.permission === 'default') {
                     await Notification.requestPermission();
                 }
-                softSeguidos = 0;
                 localStorage.removeItem(claveSync());
                 // Forzar ejecutando=false: si quedó true de un ciclo a medias,
-                // ejecutarCiclo hacía return silencioso tras «Iniciando POST…».
+                // ejecutarCiclo hacía return silencioso tras «Iniciando…».
                 marcarProgreso({
                     activo: true,
                     ejecutando: false,
                     ciclos: 0,
                     proximo: 0,
-                    reintentoSoft: false,
                 });
                 iniciarWatchdog();
-                pintar('Iniciando POST…');
+                pintar('Iniciando Jarvis… lote=' + tamañoLote());
                 ejecutarCiclo();
             }
             refrescarBoton();
@@ -2086,10 +2548,12 @@
             botonBlob,
             selectCiudad,
             selectCola,
-            selectIntervalo,
-            selectSoftMax,
+            labelLote,
+            labelWatchdog,
+            botonDescargarBuffer,
+            botonLimpiarBuffer,
         );
-        $panel.append(titulo, $estado, $blobEstado, botones, bloqueBlob);
+        $panel.append(titulo, $estado, $jarvisMeta, $blobEstado, botones, bloqueBlob);
         document.body.appendChild($panel);
         configValidadorLista();
         refrescarEstadoBlob();
@@ -2098,14 +2562,15 @@
     // ─── Arranque ────────────────────────────────────────────────────────────
 
     instalarHookValidador();
+    sincronizarTimeoutsCompartidos();
     crearPanel();
     log(
-        `sandbox 2.0.11 · Validador timeout ${CONFIG.validador.timeoutMs}ms · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+        `jarvis 2.1.5 · lote=${tamañoLote()} · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · buffer=${cargarBufferAgendados().length} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();
     if (!estado.activo) {
-        pintar('Inactivo. Pulsa Iniciar (solo POST).');
+        pintar('Inactivo. Pulsa Iniciar (Jarvis: API→Reserva×N→Creo×N).');
     } else {
         // Tras hang/página rota: no retomar con ejecutando trabado.
         marcarProgreso({ ejecutando: false });
@@ -2113,9 +2578,7 @@
         if (!estado.proximo || Date.now() >= estado.proximo) {
             ejecutarCiclo();
         } else {
-            programarSiguiente(Math.max(0, estado.proximo - Date.now()), {
-                soft: !!estado.reintentoSoft,
-            });
+            programarSiguiente(Math.max(0, estado.proximo - Date.now()));
         }
     }
 })();

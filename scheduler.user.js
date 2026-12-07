@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (jarvis)
 // @namespace    super-scheduler
-// @version      2.1.1-jarvis
-// @description  [JARVIS] Panel mínimo · poll API ~250ms → Reserva/Creo. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
+// @version      2.1.2-jarvis
+// @description  [JARVIS] Panel mínimo · lote paralelo Reserva/Creo · poll API ~250ms. Sin Soft/intervalo ni Horas local. Máscara PII fija. Timeout Validador 180s.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -114,11 +114,13 @@
 
         // Jarvis: vigilante publica slots en API local; este script solo Reserva→Creo.
         // apiBase: misma PC → 127.0.0.1; otras PCs en LAN → IP de Fernando-PC.
+        // loteSize: N clientes en paralelo por ts (panel «Tamaño lote»; empty/invalid → 1).
         jarvis: {
             activo: true,
             apiBase: 'http://192.168.40.5:8787',
             pollMs: 250,
             timeoutMs: 5000,
+            loteSize: 1,
         },
 
         textosClienteConCita: [
@@ -150,6 +152,7 @@
     const CLAVE_VALIDADOR_BLOB = 'ssValidadorBlob';
     const CLAVE_LOG = 'ssMonitorLog';
     const CLAVE_JARVIS_TS = 'ssJarvisLastTs';
+    const CLAVE_LOTE = 'ssJarvisLote';
 
     /** @type {Record<string, string|number>} last consumed API ts per ciudad */
     let jarvisLastTs = (() => {
@@ -162,6 +165,16 @@
     let timerReintento = null;
     let timerWatchdog = null;
     let clienteActual = null;
+    /** Serializa lecturas/escrituras locales de clientes (lote paralelo). */
+    let colaEscrituraClientes = Promise.resolve();
+    function conLockClientes(fn) {
+        const corrida = colaEscrituraClientes.then(fn, fn);
+        colaEscrituraClientes = corrida.then(
+            () => undefined,
+            () => undefined,
+        );
+        return corrida;
+    }
     let configValidador = null;
     let origenBlobValidador = '';
     let hookValidadorListo = false;
@@ -176,6 +189,18 @@
     const urlSheet = () => (CONFIG.sheet.url || localStorage.getItem(CLAVE_SHEET_URL) || '').trim();
     const nombreHoja = () => (CONFIG.sheet.hoja || localStorage.getItem(CLAVE_HOJA) || '').trim();
     const nombreCola = () => (localStorage.getItem(CLAVE_COLA) || '').trim();
+
+    /** Tamaño lote: localStorage (o CONFIG.jarvis.loteSize). Empty/invalid → 1. */
+    function tamañoLote() {
+        let raw = localStorage.getItem(CLAVE_LOTE);
+        if (raw == null || String(raw).trim() === '') {
+            const cfg = CONFIG.jarvis && CONFIG.jarvis.loteSize;
+            raw = cfg == null ? '' : String(cfg);
+        }
+        const n = Number(String(raw).trim());
+        if (!Number.isFinite(n) || n < 1) return 1;
+        return Math.min(50, Math.floor(n));
+    }
 
     const claveClientes = () => {
         const hoja = nombreHoja();
@@ -1291,10 +1316,8 @@
         };
     }
 
-    async function reservarYCrear(cliente, cola, fechaIso, slot) {
+    function citaBaseDesdeSlot(cliente, cola, fechaIso, slot) {
         const cfg = CONFIG.validador || {};
-        const recurso = cfg.recurso || 'CitasDIAN';
-        const token = tokenInfo();
         const tipoVirt = String(cfg.tipoEspecialidadVirtual || '2');
         const cita = plantillaCita(cliente.tipoPersona || '1', tipoVirt);
         cita.Cola = {
@@ -1303,8 +1326,18 @@
         };
         cita.Fecha = fechaIso;
         cita.Hora = slot.HoraAgenda;
+        // Misma lista GUID del slot para cada Reserva del lote (no repartir GUIDs).
         cita.IdAgenda = slot.IdentificadoresAgendas;
         cita.UsuarioCliente = usuarioDesdeCliente(cliente);
+        return cita;
+    }
+
+    /** Reserva → AgendaDisponibleId propio del cliente. No hace Creo. */
+    async function hacerReserva(cliente, cola, fechaIso, slot) {
+        const cfg = CONFIG.validador || {};
+        const recurso = cfg.recurso || 'CitasDIAN';
+        const token = tokenInfo();
+        const cita = citaBaseDesdeSlot(cliente, cola, fechaIso, slot);
 
         const rReserva = await postValidadorValidar({
             Fuente: 'Validador',
@@ -1322,9 +1355,31 @@
         const reservaObj = deserializarObjValidador(
             (rReserva.ObjetosEncontrados && rReserva.ObjetosEncontrados[0]) || null,
         );
-        if (reservaObj && reservaObj.AgendaDisponibleId) {
-            cita.IdAgenda = reservaObj.AgendaDisponibleId;
+        const agendaId =
+            (reservaObj && reservaObj.AgendaDisponibleId) || cita.IdAgenda;
+        if (!agendaId) {
+            throw new ErrorAgendamiento(
+                'Reserva: sin AgendaDisponibleId',
+                'sin AgendaDisponibleId',
+            );
         }
+        return {
+            cliente,
+            agendaId,
+            citaPayload: { ...cita, IdAgenda: agendaId },
+        };
+    }
+
+    /** Creo con el AgendaDisponibleId de ESE cliente (no mezclar entre pipelines). */
+    async function hacerCreo(reservaOk, slot, fechaIso) {
+        const cfg = CONFIG.validador || {};
+        const recurso = cfg.recurso || 'CitasDIAN';
+        const token = tokenInfo();
+        const cita = {
+            ...reservaOk.citaPayload,
+            IdAgenda: reservaOk.agendaId,
+            UsuarioCliente: usuarioDesdeCliente(reservaOk.cliente),
+        };
 
         const rCreo = await postValidadorValidar({
             Fuente: 'Validador',
@@ -1347,7 +1402,154 @@
             fechaSheet: fechaLimpiaParaSheet(fechaIso),
             hora: horaLimpiaParaSheet(slot),
             idAgenda: cita.IdAgenda,
+            cliente: reservaOk.cliente,
         };
+    }
+
+    async function reservarYCrear(cliente, cola, fechaIso, slot) {
+        const reservaOk = await hacerReserva(cliente, cola, fechaIso, slot);
+        return await hacerCreo(reservaOk, slot, fechaIso);
+    }
+
+    /**
+     * Lote paralelo: N Reservas (mismo GUID list) → N Creos (cada uno con su
+     * AgendaDisponibleId). Sheet se escribe por cliente al terminar SU Creo.
+     * @returns {{ oks: number, fallos: number, msgs: string[] }}
+     */
+    async function reservarYCrearLote(lote, cola, fechaIso, slot) {
+        const n = lote.length;
+        pintar(`Reserva×${n} en paralelo…`);
+        const reservaSettled = await Promise.allSettled(
+            lote.map((c) => hacerReserva(c, cola, fechaIso, slot)),
+        );
+
+        const listosCreo = [];
+        let fallos = 0;
+        const msgs = [];
+
+        for (let i = 0; i < n; i++) {
+            const cliente = lote[i];
+            const settled = reservaSettled[i];
+            if (settled.status === 'fulfilled') {
+                listosCreo.push(settled.value);
+                continue;
+            }
+            fallos += 1;
+            const e = settled.reason;
+            clienteActual = cliente;
+            if (esClienteConCita(e)) {
+                log(`Reserva ${cliente.cedula}: con cita — ${e.message}`);
+                await marcarAgendado({
+                    date: '',
+                    hour: '',
+                    detalle: e.message || 'cliente con cita',
+                    cliente,
+                });
+                msgs.push(`${cliente.cedula}: con cita`);
+            } else if (esErrorAgendamiento(e)) {
+                log(`Reserva ${cliente.cedula}: ${e.message}`);
+                await marcarSoloDetalle(e.detalle || e.message, cliente);
+                msgs.push(`${cliente.cedula}: Reserva fail`);
+            } else {
+                log(`Reserva ${cliente.cedula}: ${((e && e.message) || e)}`);
+                await marcarSoloDetalle(String((e && e.message) || e || 'Reserva error'), cliente);
+                msgs.push(`${cliente.cedula}: Reserva err`);
+            }
+        }
+
+        if (!listosCreo.length) {
+            return { oks: 0, fallos, msgs, algunaReservaOk: false };
+        }
+
+        pintar(`Creo×${listosCreo.length} en paralelo…`);
+
+        const creoSettled = await Promise.allSettled(
+            listosCreo.map((reservaOk) =>
+                (async () => {
+                    const cliente = reservaOk.cliente;
+                    clienteActual = cliente;
+                    try {
+                        const cita = await hacerCreo(reservaOk, slot, fechaIso);
+                        const sheetRes = await marcarAgendado({
+                            date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
+                            hour: cita.hora,
+                            name: `${cliente.nombre} ${cliente.apellido}`.trim(),
+                            email: cliente.email,
+                            cliente,
+                        });
+                        if (!sheetRes.sheetOk) {
+                            log(
+                                'AVISO: cita DIAN OK pero Sheet no confirmó true — se reintentará escribir',
+                            );
+                            try {
+                                await actualizarClienteSheetConReintentos({
+                                    cedula: cliente.cedula,
+                                    date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
+                                    hour: cita.hora,
+                                    name: `${cliente.nombre} ${cliente.apellido}`.trim(),
+                                    email: cliente.email,
+                                    scheduled: true,
+                                    detalle:
+                                        'Cita DIAN OK ' +
+                                        cita.codigoCita +
+                                        '; Sheet falló al marcar: ' +
+                                        (sheetRes.error || ''),
+                                });
+                            } catch (e2) {
+                                log(
+                                    'Sheet aún falló tras OK DIAN: ' +
+                                        ((e2 && e2.message) || e2),
+                                );
+                            }
+                        }
+                        const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${cita.fechaSheet || ''} · ${cliente.cedula}`;
+                        log('OK ' + msg);
+                        celebracionExito(msg);
+                        return { ok: true, msg };
+                    } catch (e) {
+                        if (esClienteConCita(e)) {
+                            log(`Creo ${cliente.cedula}: con cita — ${e.message}`);
+                            await marcarAgendado({
+                                date: '',
+                                hour: '',
+                                detalle: e.message || 'cliente con cita',
+                                cliente,
+                            });
+                            return { ok: false, msg: `${cliente.cedula}: con cita (Creo)` };
+                        }
+                        if (esErrorAgendamiento(e)) {
+                            log(`Creo ${cliente.cedula}: ${e.message}`);
+                            await marcarSoloDetalle(e.detalle || e.message, cliente);
+                            return { ok: false, msg: `${cliente.cedula}: Creo fail` };
+                        }
+                        log(`Creo ${cliente.cedula}: ${((e && e.message) || e)}`);
+                        await marcarSoloDetalle(
+                            String((e && e.message) || e || 'Creo error'),
+                            cliente,
+                        );
+                        return { ok: false, msg: `${cliente.cedula}: Creo err` };
+                    }
+                })(),
+            ),
+        );
+
+        let oks = 0;
+        for (let i = 0; i < creoSettled.length; i++) {
+            const s = creoSettled[i];
+            if (s.status === 'fulfilled' && s.value && s.value.ok) {
+                oks += 1;
+                if (s.value.msg) msgs.push(s.value.msg);
+            } else {
+                fallos += 1;
+                const msg =
+                    (s.status === 'fulfilled' && s.value && s.value.msg) ||
+                    (s.reason && s.reason.message) ||
+                    'Creo err';
+                msgs.push(msg);
+            }
+        }
+
+        return { oks, fallos, msgs, algunaReservaOk: true };
     }
 
     // ─── Errores de control ──────────────────────────────────────────────────
@@ -1392,37 +1594,47 @@
 
     // ─── Agendado / alarma ───────────────────────────────────────────────────
 
-    async function marcarAgendado({ date, hour, name, email, detalle } = {}) {
-        const clientes = cargarClientes();
-        const cedula = clienteActual && clienteActual.cedula;
+    async function marcarAgendado({ date, hour, name, email, detalle, cliente } = {}) {
+        const ref = cliente || clienteActual;
+        const cedula = ref && ref.cedula;
         if (cedula == null) return { sheetOk: false };
-        const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
-        if (idx < 0) return { sheetOk: false };
-        const prev = clientes[idx];
         const dateSheet = date || '';
         const hourSheet = hour || '';
-        clientes[idx] = {
-            ...prev,
-            scheduled: true,
-            detalle: detalle !== undefined ? detalle : prev.detalle || '',
-            cita: {
-                fecha: dateSheet,
-                hora: hourSheet,
-                tramite: textoCiudadPreferida(prev),
-                agendadoEn: new Date().toISOString(),
-            },
-            name: name || prev.nombre,
-            email: email || prev.email,
-        };
-        guardarClientes(clientes);
+        let prevNombre = '';
+        let prevEmail = '';
+        let encontrado = false;
+        await conLockClientes(() => {
+            const clientes = cargarClientes();
+            const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
+            if (idx < 0) return;
+            encontrado = true;
+            const prev = clientes[idx];
+            prevNombre = prev.nombre || '';
+            prevEmail = prev.email || '';
+            clientes[idx] = {
+                ...prev,
+                scheduled: true,
+                detalle: detalle !== undefined ? detalle : prev.detalle || '',
+                cita: {
+                    fecha: dateSheet,
+                    hora: hourSheet,
+                    tramite: textoCiudadPreferida(prev),
+                    agendadoEn: new Date().toISOString(),
+                },
+                name: name || prev.nombre,
+                email: email || prev.email,
+            };
+            guardarClientes(clientes);
+        });
+        if (!encontrado) return { sheetOk: false };
         if (!(CONFIG.sheet.activo && urlSheet())) return { sheetOk: true };
         try {
             const payload = {
                 cedula,
                 date: dateSheet,
                 hour: hourSheet,
-                name: name || prev.nombre || '',
-                email: email || prev.email || '',
+                name: name || prevNombre || '',
+                email: email || prevEmail || '',
                 scheduled: true,
             };
             if (detalle !== undefined) payload.detalle = detalle;
@@ -1435,15 +1647,18 @@
     }
 
     /** Solo escribe columna detalle (no marca scheduled). */
-    async function marcarSoloDetalle(detalle) {
-        const cedula = clienteActual && clienteActual.cedula;
+    async function marcarSoloDetalle(detalle, cliente) {
+        const ref = cliente || clienteActual;
+        const cedula = ref && ref.cedula;
         if (cedula == null || detalle == null) return;
-        const clientes = cargarClientes();
-        const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
-        if (idx >= 0) {
-            clientes[idx] = { ...clientes[idx], detalle: String(detalle) };
-            guardarClientes(clientes);
-        }
+        await conLockClientes(() => {
+            const clientes = cargarClientes();
+            const idx = clientes.findIndex((c) => String(c.cedula) === String(cedula));
+            if (idx >= 0) {
+                clientes[idx] = { ...clientes[idx], detalle: String(detalle) };
+                guardarClientes(clientes);
+            }
+        });
         if (!(CONFIG.sheet.activo && urlSheet())) return;
         try {
             await actualizarClienteSheetConReintentos({ cedula, detalle: String(detalle) });
@@ -1763,76 +1978,65 @@
                 throw new SinCupo('ningún pendiente con cédula para POST');
             }
 
-            const cliente = listos[0];
-            clienteActual = cliente;
+            const nLote = tamañoLote();
+            const lote = listos.slice(0, nLote);
+            clienteActual = lote[0];
             const maskCel =
                 (CONFIG.validador &&
                     CONFIG.validador.mascaraPii &&
                     CONFIG.validador.mascaraPii.celular) ||
                 '3000056';
             log(
-                `Cliente ${cliente.cedula} · cel máscara=${maskCel} · tipo=${cliente.tipoPersona} · PII fija`,
+                `Lote ${lote.length}/${nLote} · cédulas=${lote.map((c) => c.cedula).join(',')} · cel máscara=${maskCel} · PII fija`,
             );
 
             pintar('Resolviendo cola…');
-            const cola = await resolverColaPorTramite(cliente);
+            // Misma cola (ciudad hoja + selección) para todo el lote.
+            const cola = await resolverColaPorTramite(lote[0]);
             log(`Cola IdEspecialidad=${cola.IdEspecialidad} · ${cola.Nombre}`);
 
             pintar('Jarvis: poll API…');
-            const slotsPack = await obtenerSlotsParaCiclo(cliente, cola);
+            const slotsPack = await obtenerSlotsParaCiclo(lote[0], cola);
             const { fechaConsultada, slots } = slotsPack;
             const jarvisTs = slotsPack.ts;
             const slot = slots[0];
             log(
-                `Slot ${slot.Contenido || slot.HoraAgenda} → ${slot.IdentificadoresAgendas} (${slots.length} disponibles)`,
+                `Slot ${slot.Contenido || slot.HoraAgenda} → ${slot.IdentificadoresAgendas} (${slots.length} disponibles) · lote=${lote.length}`,
             );
 
-            pintar('Reserva → Creo…');
-            const cita = await reservarYCrear(cliente, cola, fechaConsultada, slot);
-            if (jarvisTs != null) {
-                const ck = ciudadClaveParaJarvis(cliente, cola);
+            const resultado = await reservarYCrearLote(
+                lote,
+                cola,
+                fechaConsultada,
+                slot,
+            );
+
+            // Consumir ts si hubo ≥1 Reserva OK (GUID usado). Si todas fallaron Reserva, reintentar mismo ts.
+            if (resultado.algunaReservaOk && jarvisTs != null) {
+                const ck = ciudadClaveParaJarvis(lote[0], cola);
                 jarvisLastTs[ck] = jarvisTs;
                 persistirJarvisTs();
             }
 
-            const sheetRes = await marcarAgendado({
-                date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
-                hour: cita.hora,
-                name: `${cliente.nombre} ${cliente.apellido}`.trim(),
-                email: cliente.email,
-            });
-            if (!sheetRes.sheetOk) {
-                log('AVISO: cita DIAN OK pero Sheet no confirmó true — se reintentará escribir');
-                try {
-                    await actualizarClienteSheetConReintentos({
-                        cedula: cliente.cedula,
-                        date: cita.fechaSheet || fechaLimpiaParaSheet(cita.fecha),
-                        hour: cita.hora,
-                        name: `${cliente.nombre} ${cliente.apellido}`.trim(),
-                        email: cliente.email,
-                        scheduled: true,
-                        detalle:
-                            'Cita DIAN OK ' +
-                            cita.codigoCita +
-                            '; Sheet falló al marcar: ' +
-                            (sheetRes.error || ''),
-                    });
-                } catch (e2) {
-                    log('Sheet aún falló tras OK DIAN: ' + ((e2 && e2.message) || e2));
-                }
-            }
-
-            const msg = `Cita ${cita.codigoCita} · ${cita.hora} · ${cita.fechaSheet || ''} · ${cliente.cedula}`;
-            log('OK ' + msg);
-            celebracionExito(msg);
+            const resumen =
+                `Lote OK ${resultado.oks}/${lote.length}` +
+                (resultado.fallos ? ` · fail ${resultado.fallos}` : '');
+            log(resumen + (resultado.msgs.length ? ' · ' + resultado.msgs.join(' | ') : ''));
 
             const quedan = cargarClientes().filter((c) => !c.scheduled && clienteListoParaPost(c));
+            if (!leerEstado().activo) {
+                pintar(resumen + ' · detenido');
+                return;
+            }
             if (quedan.length) {
+                // Siguiente lote en el próximo ts nuevo (mismo ts ya consumido se salta en poll).
                 const espera = (CONFIG.segundosAntesDelSiguienteCliente || 0) * 1000;
-                pintar(msg + ` · quedan ${quedan.length}`, true);
-                programarSiguiente(Math.max(espera, 2000));
+                pintar(resumen + ` · quedan ${quedan.length} → poll próximo ts`, true);
+                programarSiguiente(
+                    Math.max(espera, resultado.algunaReservaOk ? 500 : esperaReintentoMs()),
+                );
             } else {
-                detener(msg + ' · cola completa', { sonido: false });
+                detener(resumen + ' · cola completa', { sonido: false });
             }
         } catch (e) {
             if (esFinCola(e)) {
@@ -2012,6 +2216,43 @@
             pintar(v ? `Cola ${v}` : 'Cola: toda la hoja');
         };
 
+        const labelLote = document.createElement('label');
+        labelLote.style.cssText =
+            'display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#333';
+        labelLote.textContent = 'Tamaño lote';
+        const inputLote = document.createElement('input');
+        inputLote.type = 'number';
+        inputLote.min = '1';
+        inputLote.max = '50';
+        inputLote.step = '1';
+        inputLote.title = 'Clientes en paralelo por ts (vacío/ inválido → 1)';
+        inputLote.style.cssText =
+            estiloBtn + ';width:52px;padding:4px 6px;text-align:center';
+        inputLote.value = String(tamañoLote());
+        const persistirLote = () => {
+            const raw = String(inputLote.value || '').trim();
+            if (raw === '') {
+                localStorage.removeItem(CLAVE_LOTE);
+                inputLote.value = '1';
+                pintar('Tamaño lote: 1');
+                return;
+            }
+            const n = Number(raw);
+            if (!Number.isFinite(n) || n < 1) {
+                localStorage.removeItem(CLAVE_LOTE);
+                inputLote.value = '1';
+                pintar('Tamaño lote inválido → 1');
+                return;
+            }
+            const v = Math.min(50, Math.floor(n));
+            localStorage.setItem(CLAVE_LOTE, String(v));
+            inputLote.value = String(v);
+            pintar(`Tamaño lote: ${v}`);
+        };
+        inputLote.onchange = persistirLote;
+        inputLote.onblur = persistirLote;
+        labelLote.appendChild(inputLote);
+
         refrescarBoton = () => {
             boton.textContent = leerEstado().activo ? 'Detener' : 'Iniciar';
         };
@@ -2044,14 +2285,14 @@
                     proximo: 0,
                 });
                 iniciarWatchdog();
-                pintar('Iniciando Jarvis…');
+                pintar('Iniciando Jarvis… lote=' + tamañoLote());
                 ejecutarCiclo();
             }
             refrescarBoton();
         };
 
         refrescarBoton();
-        botones.append(boton, botonSheet, botonBlob, selectCiudad, selectCola);
+        botones.append(boton, botonSheet, botonBlob, selectCiudad, selectCola, labelLote);
         $panel.append(titulo, $estado, $jarvisMeta, $blobEstado, botones, bloqueBlob);
         document.body.appendChild($panel);
         configValidadorLista();
@@ -2063,12 +2304,12 @@
     instalarHookValidador();
     crearPanel();
     log(
-        `jarvis 2.1.1 · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
+        `jarvis 2.1.2 · lote=${tamañoLote()} · API ${jarvisApiBase()} · poll ${jarvisPollMs()}ms · Validador ${CONFIG.validador.timeoutMs}ms · fecha ref ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();
     if (!estado.activo) {
-        pintar('Inactivo. Pulsa Iniciar (Jarvis: API→Reserva→Creo).');
+        pintar('Inactivo. Pulsa Iniciar (Jarvis: API→Reserva×N→Creo×N).');
     } else {
         // Tras hang/página rota: no retomar con ejecutando trabado.
         marcarProgreso({ ejecutando: false });

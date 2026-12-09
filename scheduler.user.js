@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.12-sandbox
+// @version      2.0.13-sandbox
 // @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
@@ -107,7 +107,7 @@
             url: '',
             hoja: '',
             ciudades: ['Bogota', 'Medellin', 'Cali', 'Bucaramanga', 'Manizales'],
-            colas: ['A', 'B', 'C', 'D', 'E', 'F'],
+            colas: ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'],
             timeoutMs: 30000,
             reintentosSchedule: 3,
             refrescoSegundos: 60,
@@ -2066,7 +2066,18 @@
         const selectCola = document.createElement('select');
         selectCola.style.cssText = estiloBtn + ';max-width:90px';
         selectCola.appendChild(new Option('Cola…', ''));
-        for (const cola of CONFIG.sheet.colas || ['A', 'B', 'C']) {
+        for (const cola of CONFIG.sheet.colas || [
+            'A',
+            'B',
+            'C',
+            'D',
+            'E',
+            'F',
+            'G',
+            'H',
+            'I',
+            'J',
+        ]) {
             selectCola.appendChild(new Option(`Cola ${cola}`, cola));
         }
         selectCola.value = nombreCola();
@@ -2192,7 +2203,7 @@
     sincronizarTimeoutsCompartidos();
     crearPanel();
     log(
-        `sandbox 2.0.12 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+        `sandbox 2.0.13 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
     );
 
     const estado = leerEstado();

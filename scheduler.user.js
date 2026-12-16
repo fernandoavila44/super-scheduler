@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.15-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie (HttpOnly afd_azwaf_captcha).
+// @version      2.0.16-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie + auto-restore/reload-resume.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -159,15 +159,22 @@
     /** Azure Front Door / WAF captcha cookie (JWT-like, HttpOnly). Persistida en localStorage. */
     const WAF_COOKIE_NAME = 'afd_azwaf_captcha';
     const CLAVE_WAF_CAPTCHA = 'ssAfdAzwafCaptcha';
+    /** sessionStorage: tras ≥5×403 → reload y auto-resume. */
+    const CLAVE_WAF_RESUME = 'ssWafResume';
+    const CLAVE_WAF_RELOAD_COUNT = 'ssWafReloadCount';
     const WAF_403_UMBRAL = 5;
     const WAF_COOKIE_URL = 'https://agendamiento.dian.gov.co/';
     const WAF_COOKIE_DOMAIN = '.agendamiento.dian.gov.co';
+    const WAF_SET_REINTENTOS = 4;
+    const WAF_SET_BACKOFF_MS = 450;
+    /** Máx. auto-reloads WAF por pestaña/sesión antes de pedir captcha. */
+    const WAF_MAX_RELOADS_SESION = 2;
     const WAF_GM_HINT =
         'TM: Config Mode=Advanced → Security → Allow scripts to access cookies = All; concede @grant GM_cookie / GM.cookie.';
 
     let softSeguidos = 0;
     let waf403Seguidos = 0;
-    /** Tras ≥5×403 solo reinyectamos una vez; si sigue 403 → pausa (sin bucle). */
+    /** Tras ≥5×403: un reinject in-place; si falla o sigue 403 → reload-resume (cap sesión). */
     let wafReinyectadoPor403 = false;
     let timerReintento = null;
     let timerWatchdog = null;
@@ -481,8 +488,47 @@
         }
     }
 
+    function wafReloadsEstaSesion() {
+        try {
+            const n = Number(sessionStorage.getItem(CLAVE_WAF_RELOAD_COUNT) || 0);
+            return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+        } catch (_) {
+            return 0;
+        }
+    }
+
+    function resetWafReloadSession() {
+        try {
+            sessionStorage.removeItem(CLAVE_WAF_RELOAD_COUNT);
+            sessionStorage.removeItem(CLAVE_WAF_RESUME);
+        } catch (_) {
+            /* ignore */
+        }
+    }
+
+    function peekWafResumeFlag() {
+        try {
+            return sessionStorage.getItem(CLAVE_WAF_RESUME) === '1';
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function consumirWafResumeFlag() {
+        try {
+            if (sessionStorage.getItem(CLAVE_WAF_RESUME) === '1') {
+                sessionStorage.removeItem(CLAVE_WAF_RESUME);
+                return true;
+            }
+        } catch (_) {
+            /* ignore */
+        }
+        return false;
+    }
+
     /**
      * Cookie viva (GM_cookie) vs localStorage: gana la más nueva (exp JWT).
+     * Si list vacío pero hay LS → auto-reinject (sin reload).
      * @returns {Promise<object|null>}
      */
     async function sincronizarWafCaptchaDesdePagina() {
@@ -492,6 +538,25 @@
         } catch (e) {
             log('WAF ERROR sync: ' + ((e && e.message) || e));
             throw e;
+        }
+        if (!cookieVal) {
+            const guardadoAusente = cargarWafCaptchaGuardado();
+            if (guardadoAusente && guardadoAusente.value) {
+                log('WAF: cookie ausente pero hay ' + CLAVE_WAF_CAPTCHA + ' → auto-reinject (sin reload)');
+                const ok = await inyectarWafCookie(guardadoAusente.value);
+                if (ok) {
+                    try {
+                        cookieVal = await leerWafCookieGm();
+                    } catch (_) {
+                        cookieVal = guardadoAusente.value;
+                    }
+                    if (!cookieVal) cookieVal = guardadoAusente.value;
+                } else {
+                    return guardadoAusente;
+                }
+            } else {
+                return null;
+            }
         }
         if (!cookieVal) return cargarWafCaptchaGuardado();
         const guardado = cargarWafCaptchaGuardado();
@@ -516,28 +581,66 @@
         return persistirWafCaptcha(cookieVal, { exp: cookieExp, savedAt: Date.now() });
     }
 
-    /** Reinyecta HttpOnly vía GM_cookie.set (no document.cookie). */
+    /**
+     * Reinyecta HttpOnly vía GM_cookie.set con reintentos + backoff (unknown error, etc.).
+     * No usa document.cookie.
+     */
     async function inyectarWafCookie(valor) {
         const v = String(valor || '').trim();
         if (!v) return false;
-        try {
-            await setWafCookieGm(v, {
-                expirationDate: parseJwtExp(v) || Math.floor(Date.now() / 1000) + 86400,
-            });
-            log(
-                'WAF: cookie afd_azwaf_captcha reinyectada vía GM_cookie.set (HttpOnly, ' +
-                    WAF_COOKIE_DOMAIN +
-                    ')',
-            );
-            return true;
-        } catch (e) {
-            log('WAF ERROR al set GM_cookie: ' + ((e && e.message) || e));
-            return false;
+        const exp = parseJwtExp(v) || Math.floor(Date.now() / 1000) + 86400;
+        let ultimoErr = '';
+        for (let i = 1; i <= WAF_SET_REINTENTOS; i++) {
+            try {
+                await setWafCookieGm(v, { expirationDate: exp });
+                let ahora = '';
+                try {
+                    ahora = await leerWafCookieGm();
+                } catch (_) {
+                    ahora = '';
+                }
+                if (ahora === v || (ahora && ahora.length > 20)) {
+                    log(
+                        'WAF: cookie afd_azwaf_captcha reinyectada vía GM_cookie.set (HttpOnly, ' +
+                            WAF_COOKIE_DOMAIN +
+                            ', intento ' +
+                            i +
+                            '/' +
+                            WAF_SET_REINTENTOS +
+                            ')',
+                    );
+                    return true;
+                }
+                log(
+                    'WAF: set sin error pero list vacío (intento ' +
+                        i +
+                        '/' +
+                        WAF_SET_REINTENTOS +
+                        ') — reintento',
+                );
+            } catch (e) {
+                ultimoErr = (e && e.message) || String(e);
+                log(
+                    'WAF ERROR al set GM_cookie (intento ' +
+                        i +
+                        '/' +
+                        WAF_SET_REINTENTOS +
+                        '): ' +
+                        ultimoErr,
+                );
+            }
+            if (i < WAF_SET_REINTENTOS) {
+                await sleepMs(WAF_SET_BACKOFF_MS * i);
+            }
         }
+        if (ultimoErr) {
+            log('WAF: reinject agotó reintentos (' + ultimoErr + ') — queda valor en localStorage');
+        }
+        return false;
     }
 
     /**
-     * Asegura cookie WAF vía GM_cookie; si falta, reinyecta desde LS.
+     * Asegura cookie WAF vía GM_cookie; si falta, reinyecta desde LS (auto, sin reload).
      * @returns {Promise<{ ok: boolean, source: string, error?: string }>}
      */
     async function asegurarWafCaptcha() {
@@ -549,12 +652,24 @@
         try {
             await sincronizarWafCaptchaDesdePagina();
         } catch (e) {
+            // Si list falló pero hay LS, aún intentamos set.
+            const guardado = cargarWafCaptchaGuardado();
+            if (guardado && guardado.value) {
+                log('WAF: sync falló; intento reinject desde localStorage…');
+                if (await inyectarWafCookie(guardado.value)) {
+                    return { ok: true, source: 'localStorage' };
+                }
+            }
             return { ok: false, source: 'ninguno', error: (e && e.message) || String(e) };
         }
         let cookieVal = '';
         try {
             cookieVal = await leerWafCookieGm();
         } catch (e) {
+            const guardado = cargarWafCaptchaGuardado();
+            if (guardado && guardado.value && (await inyectarWafCookie(guardado.value))) {
+                return { ok: true, source: 'localStorage' };
+            }
             return { ok: false, source: 'ninguno', error: (e && e.message) || String(e) };
         }
         if (cookieVal) {
@@ -568,7 +683,7 @@
             return {
                 ok: false,
                 source: 'ninguno',
-                error: 'tenía localStorage pero GM_cookie.set falló',
+                error: 'tenía localStorage pero GM_cookie.set falló tras reintentos',
             };
         }
         return { ok: false, source: 'ninguno' };
@@ -637,7 +752,13 @@
     }
 
     function esWafBloqueo(e) {
-        return e && (e.name === 'WafBloqueo' || /WAF captcha necesaria/i.test(String(e.message || '')));
+        return (
+            e &&
+            (e.name === 'WafBloqueo' ||
+                e.name === 'WafReload' ||
+                /WAF captcha necesaria/i.test(String(e.message || '')) ||
+                /WAF reload resume/i.test(String(e.message || '')))
+        );
     }
 
     function esErrorHttp403(e) {
@@ -646,34 +767,94 @@
     }
 
     /**
-     * @returns {Promise<'seguir'|'reinyectar_reintentar'|'pausar'>}
+     * Sonido + flag sessionStorage + mantiene activo/ciudad/cola → reload.
+     * Arranque post-reload restaura cookie desde LS y auto-inicia.
+     */
+    function dispararWafReloadResume(motivo) {
+        const prev = wafReloadsEstaSesion();
+        const next = prev + 1;
+        try {
+            sessionStorage.setItem(CLAVE_WAF_RELOAD_COUNT, String(next));
+            sessionStorage.setItem(CLAVE_WAF_RESUME, '1');
+        } catch (e) {
+            log('WAF: no se pudo escribir sessionStorage resume: ' + ((e && e.message) || e));
+        }
+        // Ciudad/cola ya viven en localStorage (CLAVE_HOJA / CLAVE_COLA). Mantener activo.
+        if (timerReintento) {
+            clearTimeout(timerReintento);
+            timerReintento = null;
+        }
+        pararWatchdog();
+        marcarProgreso({
+            activo: true,
+            ejecutando: false,
+            reintentoSoft: false,
+            proximo: 0,
+            ultimo: 'WAF reload resume: ' + motivo,
+        });
+        pintar(
+            'WAF: ≥' +
+                WAF_403_UMBRAL +
+                '×403 → sonido + reload (' +
+                next +
+                '/' +
+                WAF_MAX_RELOADS_SESION +
+                ') y restaura cookie…',
+        );
+        log('WAF: disparo reload-resume #' + next + ' — ' + motivo);
+        try {
+            alarma('WAF 403: recarga y restaura cookie captcha', { sonido: true, titulo: true });
+        } catch (_) {
+            /* ignore */
+        }
+        setTimeout(() => {
+            location.reload();
+        }, 700);
+        const err = new Error('WAF reload resume');
+        err.name = 'WafReload';
+        throw err;
+    }
+
+    /**
+     * @returns {Promise<'seguir'|'reinyectar_reintentar'|'recargar_resume'|'pausar'>}
      */
     async function alRecibir403Dian() {
         waf403Seguidos += 1;
         log('WAF/DIAN 403 consecutivos: ' + waf403Seguidos + '/' + WAF_403_UMBRAL);
         if (waf403Seguidos < WAF_403_UMBRAL) return 'seguir';
 
-        if (!wafReinyectadoPor403) {
-            const guardado = cargarWafCaptchaGuardado();
-            if (guardado && guardado.value) {
-                log(
-                    'WAF: ≥' +
-                        WAF_403_UMBRAL +
-                        '×403 → reinyecto cookie desde localStorage vía GM_cookie (1 intento)',
-                );
-                const ok = await inyectarWafCookie(guardado.value);
-                wafReinyectadoPor403 = true;
-                waf403Seguidos = 0;
-                if (!ok) {
-                    log('WAF: reinject GM_cookie.set falló');
-                    return 'pausar';
-                }
-                return 'reinyectar_reintentar';
-            }
-            log('WAF: ≥' + WAF_403_UMBRAL + '×403 y sin cookie en localStorage');
-            return 'pausar';
+        const guardado = cargarWafCaptchaGuardado();
+
+        // 1) Un reinject in-place con reintentos (sin reload).
+        if (!wafReinyectadoPor403 && guardado && guardado.value) {
+            log(
+                'WAF: ≥' +
+                    WAF_403_UMBRAL +
+                    '×403 → reinject in-place desde localStorage (GM_cookie, con reintentos)',
+            );
+            const ok = await inyectarWafCookie(guardado.value);
+            wafReinyectadoPor403 = true;
+            waf403Seguidos = 0;
+            if (ok) return 'reinyectar_reintentar';
+            log('WAF: reinject in-place falló tras reintentos → probar reload-resume');
         }
-        log('WAF: 403 tras reinyección previa — no se reinyecta de nuevo');
+
+        // 2) Reload + resume si no se superó el tope de sesión.
+        if (guardado && guardado.value && wafReloadsEstaSesion() < WAF_MAX_RELOADS_SESION) {
+            return 'recargar_resume';
+        }
+
+        if (!guardado || !guardado.value) {
+            log('WAF: ≥' + WAF_403_UMBRAL + '×403 y sin cookie en localStorage');
+        } else {
+            log(
+                'WAF: tope de auto-reloads alcanzado (' +
+                    wafReloadsEstaSesion() +
+                    '/' +
+                    WAF_MAX_RELOADS_SESION +
+                    ') — pedir captcha',
+            );
+        }
         return 'pausar';
     }
 
@@ -1342,6 +1523,8 @@
 
         const trasExito = async (parsed) => {
             resetWaf403Tracking();
+            // DIAN OK → esta sesión ya no necesita contador de reloads WAF.
+            resetWafReloadSession();
             try {
                 await sincronizarWafCaptchaDesdePagina();
             } catch (_) {
@@ -1353,6 +1536,7 @@
         try {
             return await trasExito(await unaVez());
         } catch (e) {
+            if (esWafBloqueo(e)) throw e;
             if (!esErrorHttp403(e)) {
                 // Otro error rompe la racha de 403 consecutivos.
                 waf403Seguidos = 0;
@@ -1364,9 +1548,14 @@
                     log('WAF: probe Validador tras reinyectar cookie…');
                     return await trasExito(await unaVez());
                 } catch (e2) {
+                    if (esWafBloqueo(e2)) throw e2;
                     if (esErrorHttp403(e2)) {
+                        // Tras reinject in-place sigue 403 → reload-resume o pausa.
+                        if (wafReloadsEstaSesion() < WAF_MAX_RELOADS_SESION) {
+                            dispararWafReloadResume('probe 403 tras reinject in-place');
+                        }
                         pausarPorWafCaptcha(
-                            'Sigue 403 tras reinyectar. Recarga y resuelve el captcha.',
+                            'Sigue 403 tras reinject. Tope de reloads o sin cookie guardada — resuelve captcha.',
                         );
                     } else {
                         waf403Seguidos = 0;
@@ -1374,9 +1563,12 @@
                     throw e2;
                 }
             }
+            if (accion === 'recargar_resume') {
+                dispararWafReloadResume('≥' + WAF_403_UMBRAL + '×403');
+            }
             if (accion === 'pausar') {
                 pausarPorWafCaptcha(
-                    'Demasiados 403. Recarga y resuelve el captcha Azure.',
+                    'Demasiados 403 tras auto-restore/reload. Resuelve el captcha Azure.',
                 );
             }
             throw e;
@@ -2655,6 +2847,8 @@
                 }
                 softSeguidos = 0;
                 resetWaf403Tracking();
+                // Inicio manual (p.ej. tras captcha fresco): reinicia tope de auto-reloads WAF.
+                resetWafReloadSession();
                 localStorage.removeItem(claveSync());
                 // Forzar ejecutando=false: si quedó true de un ciclo a medias,
                 // ejecutarCiclo hacía return silencioso tras «Iniciando POST…».
@@ -2698,18 +2892,43 @@
     instalarHookValidador();
     sincronizarTimeoutsCompartidos();
     crearPanel();
-    pintar('WAF: comprobando cookie HttpOnly vía GM_cookie…');
+    const wafResumePendiente = peekWafResumeFlag();
+    pintar(
+        wafResumePendiente
+            ? 'WAF: resume tras reload — restaurando cookie desde localStorage…'
+            : 'WAF: comprobando cookie HttpOnly vía GM_cookie…',
+    );
 
     (async () => {
-        const wafInicio = await esperarYAsegurarWafCaptcha({ maxMs: 20000, tickMs: 1000 });
+        const resume = consumirWafResumeFlag();
+        if (resume) {
+            const guardado = cargarWafCaptchaGuardado();
+            if (guardado && guardado.value) {
+                log(
+                    'WAF resume: GM_cookie.set desde localStorage (reload #' +
+                        wafReloadsEstaSesion() +
+                        ')',
+                );
+                await inyectarWafCookie(guardado.value);
+            } else {
+                log('WAF resume: flag activo pero sin ' + CLAVE_WAF_CAPTCHA);
+            }
+        }
+
+        const wafInicio = await esperarYAsegurarWafCaptcha({
+            maxMs: resume ? 12000 : 20000,
+            tickMs: 800,
+        });
         log(
-            `sandbox 2.0.15 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
-                (wafInicio.error ? ` · err=${wafInicio.error}` : ''),
+            `sandbox 2.0.16 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
+                (resume ? ' · resume=1' : '') +
+                (wafInicio.error ? ` · err=${wafInicio.error}` : '') +
+                ` · reloadsSesion=${wafReloadsEstaSesion()}/${WAF_MAX_RELOADS_SESION}`,
         );
 
         const estado = leerEstado();
         if (!wafInicio.ok) {
-            if (estado.activo) {
+            if (estado.activo || resume) {
                 guardarEstado({
                     activo: false,
                     ejecutando: false,
@@ -2725,6 +2944,23 @@
                         : '(ni cookie GM ni localStorage)',
                 ),
             );
+            return;
+        }
+
+        // Resume tras 403-reload: auto-arrancar aunque el usuario no pulse Iniciar.
+        if (resume) {
+            pararAlarma();
+            resetWaf403Tracking();
+            marcarProgreso({
+                activo: true,
+                ejecutando: false,
+                reintentoSoft: false,
+                proximo: 0,
+            });
+            refrescarBoton();
+            iniciarWatchdog();
+            pintar('WAF resume OK — continuando POST…');
+            ejecutarCiclo();
             return;
         }
 

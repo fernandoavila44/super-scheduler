@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.16-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie + auto-restore/reload-resume.
+// @version      2.0.17-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie (set name+value) + auto-restore/reload-resume sin alarma.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -374,29 +374,18 @@
         return best && best.value != null ? String(best.value) : '';
     }
 
-    function setWafCookieGm(valor, meta = {}) {
+    /** Solo name+value (como inject manual); url = locator del host. Sin httpOnly/secure/sameSite/domain/exp. */
+    function setWafCookieGm(valor) {
         if (!gmCookieDisponible()) {
             return Promise.reject(errorGmCookieAusente());
         }
         const v = String(valor || '').trim();
         if (!v) return Promise.reject(new Error('WAF: valor vacío al set'));
-        const jwtExp = parseJwtExp(v);
-        const expFromMeta =
-            meta.expirationDate != null && Number.isFinite(Number(meta.expirationDate))
-                ? Math.floor(Number(meta.expirationDate))
-                : null;
-        const expirationDate =
-            expFromMeta || jwtExp || Math.floor(Date.now() / 1000) + 86400;
         const details = {
-            url: WAF_COOKIE_URL,
+            // Locator para que TM sepa el host; no forzamos flags de cookie.
+            url: typeof location !== 'undefined' && location.href ? location.href : WAF_COOKIE_URL,
             name: WAF_COOKIE_NAME,
             value: v,
-            domain: WAF_COOKIE_DOMAIN,
-            path: '/',
-            secure: true,
-            httpOnly: true,
-            sameSite: 'strict',
-            expirationDate,
         };
         return new Promise((resolve, reject) => {
             try {
@@ -588,11 +577,10 @@
     async function inyectarWafCookie(valor) {
         const v = String(valor || '').trim();
         if (!v) return false;
-        const exp = parseJwtExp(v) || Math.floor(Date.now() / 1000) + 86400;
         let ultimoErr = '';
         for (let i = 1; i <= WAF_SET_REINTENTOS; i++) {
             try {
-                await setWafCookieGm(v, { expirationDate: exp });
+                await setWafCookieGm(v);
                 let ahora = '';
                 try {
                     ahora = await leerWafCookieGm();
@@ -601,9 +589,7 @@
                 }
                 if (ahora === v || (ahora && ahora.length > 20)) {
                     log(
-                        'WAF: cookie afd_azwaf_captcha reinyectada vía GM_cookie.set (HttpOnly, ' +
-                            WAF_COOKIE_DOMAIN +
-                            ', intento ' +
+                        'WAF: cookie afd_azwaf_captcha reinyectada vía GM_cookie.set (solo name+value, intento ' +
                             i +
                             '/' +
                             WAF_SET_REINTENTOS +
@@ -795,21 +781,17 @@
         pintar(
             'WAF: ≥' +
                 WAF_403_UMBRAL +
-                '×403 → sonido + reload (' +
+                '×403 → reload (' +
                 next +
                 '/' +
                 WAF_MAX_RELOADS_SESION +
                 ') y restaura cookie…',
         );
-        log('WAF: disparo reload-resume #' + next + ' — ' + motivo);
-        try {
-            alarma('WAF 403: recarga y restaura cookie captcha', { sonido: true, titulo: true });
-        } catch (_) {
-            /* ignore */
-        }
+        log('WAF: disparo reload-resume #' + next + ' — ' + motivo + ' (sin alarma)');
+        // Sin alarma/sonido en esta ruta (Fernando).
         setTimeout(() => {
             location.reload();
-        }, 700);
+        }, 200);
         const err = new Error('WAF reload resume');
         err.name = 'WafReload';
         throw err;
@@ -2920,7 +2902,7 @@
             tickMs: 800,
         });
         log(
-            `sandbox 2.0.16 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
+            `sandbox 2.0.17 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
                 (resume ? ' · resume=1' : '') +
                 (wafInicio.error ? ` · err=${wafInicio.error}` : '') +
                 ` · reloadsSesion=${wafReloadsEstaSesion()}/${WAF_MAX_RELOADS_SESION}`,

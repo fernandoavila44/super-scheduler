@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.18-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie (set name+value) + reinject sin reload.
+// @version      2.0.19-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie + cooldown 60s (máx 5) sin reload.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -163,15 +163,20 @@
     const WAF_COOKIE_URL = 'https://agendamiento.dian.gov.co/';
     const WAF_SET_REINTENTOS = 4;
     const WAF_SET_BACKOFF_MS = 450;
+    /** Tras ≥5×403: pausa 60s («en cooldown»), reinject + auto-start. Máx 5 seguidos sin OK. */
+    const WAF_COOLDOWN_MS = 60000;
+    const WAF_COOLDOWN_MAX = 5;
     const WAF_GM_HINT =
         'TM: Config Mode=Advanced → Security → Allow scripts to access cookies = All; concede @grant GM_cookie / GM.cookie.';
 
     let softSeguidos = 0;
     let waf403Seguidos = 0;
-    /** Tras ≥5×403: un reinject desde LS; si falla o sigue 403 → pausa (sin reload). */
-    let wafReinyectadoPor403 = false;
+    /** Cooldowns WAF seguidos sin Validador OK (se resetea en éxito). */
+    let wafCooldownsSeguidos = 0;
     let timerReintento = null;
     let timerWatchdog = null;
+    let timerWafCooldown = null;
+    let timerWafCooldownTick = null;
     let clienteActual = null;
     let configValidador = null;
     let origenBlobValidador = '';
@@ -674,7 +679,21 @@
 
     function resetWaf403Tracking() {
         waf403Seguidos = 0;
-        wafReinyectadoPor403 = false;
+    }
+
+    function resetWafCooldownCounter() {
+        wafCooldownsSeguidos = 0;
+    }
+
+    function cancelarWafCooldown() {
+        if (timerWafCooldown) {
+            clearTimeout(timerWafCooldown);
+            timerWafCooldown = null;
+        }
+        if (timerWafCooldownTick) {
+            clearInterval(timerWafCooldownTick);
+            timerWafCooldownTick = null;
+        }
     }
 
     function mensajeWafCaptchaNecesaria(extra) {
@@ -685,8 +704,12 @@
     }
 
     function pausarPorWafCaptcha(extra) {
+        cancelarWafCooldown();
         resetWaf403Tracking();
-        const msg = mensajeWafCaptchaNecesaria(extra);
+        const msg =
+            extra && /cooldown agotado/i.test(String(extra))
+                ? String(extra)
+                : mensajeWafCaptchaNecesaria(extra);
         // Sin sonido en ruta WAF (Fernando).
         detener(msg, { sonido: false, titulo: false });
         const err = new Error(msg);
@@ -695,7 +718,13 @@
     }
 
     function esWafBloqueo(e) {
-        return e && (e.name === 'WafBloqueo' || /WAF captcha necesaria/i.test(String(e.message || '')));
+        return (
+            e &&
+            (e.name === 'WafBloqueo' ||
+                e.name === 'WafCooldown' ||
+                /WAF captcha necesaria/i.test(String(e.message || '')) ||
+                /cooldown agotado/i.test(String(e.message || '')))
+        );
     }
 
     function esErrorHttp403(e) {
@@ -704,35 +733,103 @@
     }
 
     /**
-     * ≥5×403: solo reinject desde LS (GM_cookie name+value). Sin reload / sin sonido.
-     * @returns {Promise<'seguir'|'reinyectar_reintentar'|'pausar'>}
+     * ≥5×403 → cooldown 60s (máx 5 seguidos sin OK). Sin reload / sin sonido.
+     * @returns {'seguir'|'cooldown'|'agotado'}
      */
-    async function alRecibir403Dian() {
+    function alRecibir403Dian() {
         waf403Seguidos += 1;
         log('WAF/DIAN 403 consecutivos: ' + waf403Seguidos + '/' + WAF_403_UMBRAL);
         if (waf403Seguidos < WAF_403_UMBRAL) return 'seguir';
+        if (wafCooldownsSeguidos >= WAF_COOLDOWN_MAX) {
+            log(
+                'WAF: cooldowns agotados (' +
+                    wafCooldownsSeguidos +
+                    '/' +
+                    WAF_COOLDOWN_MAX +
+                    ') sin Validador OK',
+            );
+            return 'agotado';
+        }
+        return 'cooldown';
+    }
+
+    /**
+     * Para el loop, muestra «en cooldown» con countdown, espera 60s,
+     * reinject desde LS y auto-arranca (sin click).
+     */
+    async function iniciarWafCooldown(motivo) {
+        cancelarWafCooldown();
+        if (timerReintento) {
+            clearTimeout(timerReintento);
+            timerReintento = null;
+        }
+        pararWatchdog();
+
+        wafCooldownsSeguidos += 1;
+        const n = wafCooldownsSeguidos;
+        waf403Seguidos = 0;
+
+        marcarProgreso({
+            activo: true,
+            ejecutando: false,
+            reintentoSoft: false,
+            proximo: Date.now() + WAF_COOLDOWN_MS,
+            ultimo: 'WAF en cooldown ' + n + '/' + WAF_COOLDOWN_MAX,
+        });
+        refrescarBoton();
+
+        const fin = Date.now() + WAF_COOLDOWN_MS;
+        const pintarCd = () => {
+            const left = Math.max(0, Math.ceil((fin - Date.now()) / 1000));
+            pintar('en cooldown (' + left + 's) · ' + n + '/' + WAF_COOLDOWN_MAX);
+        };
+        pintarCd();
+        log('WAF: en cooldown ' + n + '/' + WAF_COOLDOWN_MAX + ' — ' + motivo + ' (sin sonido/reload)');
+        timerWafCooldownTick = setInterval(pintarCd, 1000);
+
+        await new Promise((resolve) => {
+            timerWafCooldown = setTimeout(resolve, WAF_COOLDOWN_MS);
+        });
+        cancelarWafCooldown();
+
+        if (!leerEstado().activo) {
+            log('WAF: cooldown cancelado (Detener)');
+            return;
+        }
 
         const guardado = cargarWafCaptchaGuardado();
-        if (!wafReinyectadoPor403 && guardado && guardado.value) {
-            log(
-                'WAF: ≥' +
-                    WAF_403_UMBRAL +
-                    '×403 → reinject desde localStorage (GM_cookie name+value; sin reload)',
-            );
-            const ok = await inyectarWafCookie(guardado.value);
-            wafReinyectadoPor403 = true;
-            waf403Seguidos = 0;
-            if (ok) return 'reinyectar_reintentar';
-            log('WAF: reinject falló tras reintentos — pedir captcha / inject manual');
-            return 'pausar';
+        if (!guardado || !guardado.value) {
+            try {
+                pausarPorWafCaptcha(
+                    'Cooldown acabó sin ' + CLAVE_WAF_CAPTCHA + ' — resuelve captcha o Iniciar',
+                );
+            } catch (_) {
+                /* WafBloqueo */
+            }
+            return;
         }
 
-        if (!guardado || !guardado.value) {
-            log('WAF: ≥' + WAF_403_UMBRAL + '×403 y sin cookie en localStorage');
-        } else {
-            log('WAF: sigue 403 tras reinject previo — pedir captcha / inject manual (sin reload)');
+        pintar('WAF: reinject tras cooldown…');
+        const ok = await inyectarWafCookie(guardado.value);
+        if (!leerEstado().activo) return;
+        if (!ok) {
+            detener('cooldown: reinject falló — resuelve captcha o Iniciar', {
+                sonido: false,
+                titulo: false,
+            });
+            return;
         }
-        return 'pausar';
+
+        marcarProgreso({
+            activo: true,
+            ejecutando: false,
+            reintentoSoft: false,
+            proximo: 0,
+        });
+        refrescarBoton();
+        iniciarWatchdog();
+        pintar('WAF: fin cooldown — reanudando POST…');
+        ejecutarCiclo();
     }
 
     const claveClientes = () => {
@@ -1400,6 +1497,8 @@
 
         const trasExito = async (parsed) => {
             resetWaf403Tracking();
+            // Validador OK (no-403) → reinicia tope de cooldowns WAF.
+            resetWafCooldownCounter();
             try {
                 await sincronizarWafCaptchaDesdePagina();
             } catch (_) {
@@ -1417,27 +1516,14 @@
                 waf403Seguidos = 0;
                 throw e;
             }
-            const accion = await alRecibir403Dian();
-            if (accion === 'reinyectar_reintentar') {
-                try {
-                    log('WAF: probe Validador tras reinyectar cookie…');
-                    return await trasExito(await unaVez());
-                } catch (e2) {
-                    if (esWafBloqueo(e2)) throw e2;
-                    if (esErrorHttp403(e2)) {
-                        pausarPorWafCaptcha(
-                            'Sigue 403 tras reinject. Resuelve captcha o inject manual (afd_azwaf_captcha).',
-                        );
-                    } else {
-                        waf403Seguidos = 0;
-                    }
-                    throw e2;
-                }
+            const accion = alRecibir403Dian();
+            if (accion === 'cooldown') {
+                const err = new Error('WAF cooldown');
+                err.name = 'WafCooldown';
+                throw err;
             }
-            if (accion === 'pausar') {
-                pausarPorWafCaptcha(
-                    'Reinject falló o sin cookie en localStorage. Resuelve captcha o inject manual.',
-                );
+            if (accion === 'agotado') {
+                pausarPorWafCaptcha('cooldown agotado — resuelve captcha o Iniciar');
             }
             throw e;
         }
@@ -2027,6 +2113,7 @@
     }
 
     function detener(mensaje, opts = {}) {
+        cancelarWafCooldown();
         pararWatchdog();
         if (timerReintento) {
             clearTimeout(timerReintento);
@@ -2411,6 +2498,13 @@
                 detener(msg + ' · cola completa', { sonido: false });
             }
         } catch (e) {
+            if (e && e.name === 'WafCooldown') {
+                // Para el loop; cooldown arranca tras liberar ejecutando (finally).
+                setTimeout(() => {
+                    void iniciarWafCooldown('≥' + WAF_403_UMBRAL + '×403');
+                }, 0);
+                return;
+            }
             if (esWafBloqueo(e)) {
                 // detener() ya corrió dentro de pausarPorWafCaptcha
                 return;
@@ -2686,6 +2780,7 @@
                     clearTimeout(timerReintento);
                     timerReintento = null;
                 }
+                cancelarWafCooldown();
                 pararWatchdog();
                 softSeguidos = 0;
                 pararAlarma();
@@ -2715,6 +2810,8 @@
                 }
                 softSeguidos = 0;
                 resetWaf403Tracking();
+                resetWafCooldownCounter();
+                cancelarWafCooldown();
                 localStorage.removeItem(claveSync());
                 // Forzar ejecutando=false: si quedó true de un ciclo a medias,
                 // ejecutarCiclo hacía return silencioso tras «Iniciando POST…».
@@ -2764,7 +2861,7 @@
         // Si falta cookie pero hay LS → auto-reinject (sin reload) dentro de asegurar/esperar.
         const wafInicio = await esperarYAsegurarWafCaptcha({ maxMs: 20000, tickMs: 800 });
         log(
-            `sandbox 2.0.18 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
+            `sandbox 2.0.19 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
                 (wafInicio.error ? ` · err=${wafInicio.error}` : ''),
         );
 

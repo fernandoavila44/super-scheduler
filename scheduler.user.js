@@ -1,16 +1,19 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.14-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. Persistencia cookie WAF Azure (afd_azwaf_captcha).
+// @version      2.0.15-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie (HttpOnly afd_azwaf_captcha).
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_cookie
+// @grant        GM.cookie
 // @grant        unsafeWindow
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
+// @connect      agendamiento.dian.gov.co
 // @downloadURL  https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
 // @updateURL    https://github.com/fernandoavila44/super-scheduler/raw/sandbox/scheduler.user.js
 // ==/UserScript==
@@ -153,10 +156,14 @@
     /** Watchdog hang + Validador timeout (segundos): GM_setValue preferido + localStorage fallback. */
     const CLAVE_WATCHDOG_SEG = 'ssSandboxWatchdogSeg';
     const WATCHDOG_PRESETS_SEG = [180, 360, 600];
-    /** Azure Front Door / WAF captcha cookie (JWT-like). Persistida en localStorage. */
+    /** Azure Front Door / WAF captcha cookie (JWT-like, HttpOnly). Persistida en localStorage. */
     const WAF_COOKIE_NAME = 'afd_azwaf_captcha';
     const CLAVE_WAF_CAPTCHA = 'ssAfdAzwafCaptcha';
     const WAF_403_UMBRAL = 5;
+    const WAF_COOKIE_URL = 'https://agendamiento.dian.gov.co/';
+    const WAF_COOKIE_DOMAIN = '.agendamiento.dian.gov.co';
+    const WAF_GM_HINT =
+        'TM: Config Mode=Advanced → Security → Allow scripts to access cookies = All; concede @grant GM_cookie / GM.cookie.';
 
     let softSeguidos = 0;
     let waf403Seguidos = 0;
@@ -267,25 +274,7 @@
         return ms;
     }
 
-    // ─── WAF Azure captcha (afd_azwaf_captcha) ────────────────────────────────
-
-    /** Valor crudo tras `=` (sin decode): JWT WAF puede traer `=` de padding. */
-    function leerCookie(nombre) {
-        try {
-            const partes = String(document.cookie || '').split(';');
-            for (let i = 0; i < partes.length; i++) {
-                const p = partes[i];
-                const eq = p.indexOf('=');
-                if (eq < 0) continue;
-                const k = p.slice(0, eq).trim();
-                if (k !== nombre) continue;
-                return p.slice(eq + 1).trim();
-            }
-        } catch (_) {
-            /* ignore */
-        }
-        return '';
-    }
+    // ─── WAF Azure captcha (afd_azwaf_captcha, HttpOnly → GM_cookie) ──────────
 
     /** Exp (unix s) del payload JWT si el valor es JWT-like; si no, null. */
     function parseJwtExp(token) {
@@ -300,6 +289,136 @@
         } catch (_) {
             return null;
         }
+    }
+
+    function gmCookieDisponible() {
+        try {
+            if (typeof GM !== 'undefined' && GM.cookie && typeof GM.cookie.list === 'function') {
+                return true;
+            }
+        } catch (_) {
+            /* ignore */
+        }
+        try {
+            if (typeof GM_cookie !== 'undefined') {
+                if (typeof GM_cookie.list === 'function') return true;
+                if (typeof GM_cookie === 'function') return true;
+            }
+        } catch (_) {
+            /* ignore */
+        }
+        return false;
+    }
+
+    function errorGmCookieAusente() {
+        return new Error(
+            'GM_cookie/GM.cookie no disponible — no se puede leer cookie HttpOnly afd_azwaf_captcha. ' +
+                WAF_GM_HINT +
+                ' (document.cookie no sirve: la cookie es HttpOnly).',
+        );
+    }
+
+    /** Lista cookie WAF vía Tampermonkey (ve HttpOnly). */
+    function listarWafCookieGm() {
+        if (!gmCookieDisponible()) {
+            return Promise.reject(errorGmCookieAusente());
+        }
+        const details = { url: WAF_COOKIE_URL, name: WAF_COOKIE_NAME };
+        return new Promise((resolve, reject) => {
+            try {
+                if (typeof GM !== 'undefined' && GM.cookie && typeof GM.cookie.list === 'function') {
+                    Promise.resolve(GM.cookie.list(details)).then(
+                        (cookies) => resolve(Array.isArray(cookies) ? cookies : []),
+                        (err) => reject(err instanceof Error ? err : new Error(String(err))),
+                    );
+                    return;
+                }
+                if (typeof GM_cookie !== 'undefined' && typeof GM_cookie.list === 'function') {
+                    GM_cookie.list(details, (cookies, error) => {
+                        if (error) reject(new Error(String(error)));
+                        else resolve(Array.isArray(cookies) ? cookies : []);
+                    });
+                    return;
+                }
+                if (typeof GM_cookie === 'function') {
+                    GM_cookie('list', details, (cookies, error) => {
+                        if (error) reject(new Error(String(error)));
+                        else resolve(Array.isArray(cookies) ? cookies : []);
+                    });
+                    return;
+                }
+                reject(errorGmCookieAusente());
+            } catch (e) {
+                reject(e instanceof Error ? e : new Error(String(e)));
+            }
+        });
+    }
+
+    async function leerWafCookieGm() {
+        const cookies = await listarWafCookieGm();
+        if (!cookies.length) return '';
+        // Preferir la de mayor expirationDate si hay varias.
+        let best = cookies[0];
+        for (let i = 1; i < cookies.length; i++) {
+            const a = Number(best.expirationDate) || 0;
+            const b = Number(cookies[i].expirationDate) || 0;
+            if (b > a) best = cookies[i];
+        }
+        return best && best.value != null ? String(best.value) : '';
+    }
+
+    function setWafCookieGm(valor, meta = {}) {
+        if (!gmCookieDisponible()) {
+            return Promise.reject(errorGmCookieAusente());
+        }
+        const v = String(valor || '').trim();
+        if (!v) return Promise.reject(new Error('WAF: valor vacío al set'));
+        const jwtExp = parseJwtExp(v);
+        const expFromMeta =
+            meta.expirationDate != null && Number.isFinite(Number(meta.expirationDate))
+                ? Math.floor(Number(meta.expirationDate))
+                : null;
+        const expirationDate =
+            expFromMeta || jwtExp || Math.floor(Date.now() / 1000) + 86400;
+        const details = {
+            url: WAF_COOKIE_URL,
+            name: WAF_COOKIE_NAME,
+            value: v,
+            domain: WAF_COOKIE_DOMAIN,
+            path: '/',
+            secure: true,
+            httpOnly: true,
+            sameSite: 'strict',
+            expirationDate,
+        };
+        return new Promise((resolve, reject) => {
+            try {
+                if (typeof GM !== 'undefined' && GM.cookie && typeof GM.cookie.set === 'function') {
+                    Promise.resolve(GM.cookie.set(details)).then(
+                        () => resolve(true),
+                        (err) => reject(err instanceof Error ? err : new Error(String(err))),
+                    );
+                    return;
+                }
+                if (typeof GM_cookie !== 'undefined' && typeof GM_cookie.set === 'function') {
+                    GM_cookie.set(details, (error) => {
+                        if (error) reject(new Error(String(error)));
+                        else resolve(true);
+                    });
+                    return;
+                }
+                if (typeof GM_cookie === 'function') {
+                    GM_cookie('set', details, (error) => {
+                        if (error) reject(new Error(String(error)));
+                        else resolve(true);
+                    });
+                    return;
+                }
+                reject(errorGmCookieAusente());
+            } catch (e) {
+                reject(e instanceof Error ? e : new Error(String(e)));
+            }
+        });
     }
 
     function cargarWafCaptchaGuardado() {
@@ -338,13 +457,47 @@
         return entry;
     }
 
-    /** Cookie viva en página vs localStorage: gana la más nueva (exp JWT o savedAt). */
-    function sincronizarWafCaptchaDesdePagina() {
-        const cookieVal = leerCookie(WAF_COOKIE_NAME);
+    /** Soft: UI DIAN ya cargó (captcha probablemente resuelto); no sustituye GM_cookie. */
+    function dianUiListaTrasCaptcha() {
+        try {
+            const win = vistaPagina();
+            const jq = win.jQuery || win.$;
+            if (!jq || typeof jq.ajax !== 'function') return false;
+            const txt = String((document.body && document.body.innerText) || '').slice(0, 4000);
+            if (
+                /completar\s+el\s+captcha|azure\s+front\s+door|human\s+verification|afd_azwaf/i.test(
+                    txt,
+                )
+            ) {
+                return false;
+            }
+            if (document.querySelector('#form1, form[action*="Player"], #MainContent')) {
+                return true;
+            }
+            if (typeof win.Sys !== 'undefined') return true;
+            return !!document.querySelector('form') && /agendamiento\.dian\.gov\.co/i.test(location.hostname);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    /**
+     * Cookie viva (GM_cookie) vs localStorage: gana la más nueva (exp JWT).
+     * @returns {Promise<object|null>}
+     */
+    async function sincronizarWafCaptchaDesdePagina() {
+        let cookieVal = '';
+        try {
+            cookieVal = await leerWafCookieGm();
+        } catch (e) {
+            log('WAF ERROR sync: ' + ((e && e.message) || e));
+            throw e;
+        }
         if (!cookieVal) return cargarWafCaptchaGuardado();
         const guardado = cargarWafCaptchaGuardado();
         const cookieExp = parseJwtExp(cookieVal);
         if (!guardado || !guardado.value) {
+            log('WAF: GM_cookie → localStorage ' + CLAVE_WAF_CAPTCHA);
             return persistirWafCaptcha(cookieVal, { exp: cookieExp, savedAt: Date.now() });
         }
         if (guardado.value === cookieVal) {
@@ -356,65 +509,110 @@
         const gExp = Number(guardado.exp) || 0;
         const cExp = Number(cookieExp) || 0;
         if (cExp && gExp && cExp < gExp) {
-            log(
-                'WAF: cookie página más vieja que localStorage (exp) — se conserva storage',
-            );
+            log('WAF: cookie GM más vieja que localStorage (exp) — se conserva storage');
             return guardado;
         }
-        if (!cExp && !gExp && Number(guardado.savedAt) > Date.now()) {
-            return guardado;
-        }
-        log('WAF: sincronizo afd_azwaf_captcha → localStorage (valor de página)');
+        log('WAF: sincronizo afd_azwaf_captcha → localStorage (GM_cookie)');
         return persistirWafCaptcha(cookieVal, { exp: cookieExp, savedAt: Date.now() });
     }
 
-    function inyectarWafCookie(valor) {
+    /** Reinyecta HttpOnly vía GM_cookie.set (no document.cookie). */
+    async function inyectarWafCookie(valor) {
         const v = String(valor || '').trim();
         if (!v) return false;
-        // No encodeURIComponent: el JWT suele llevar `=` de padding; hay que reinyectar tal cual.
         try {
-            // Host actual (agendamiento.dian.gov.co); path=/ para Player.aspx y APIs.
-            document.cookie =
-                WAF_COOKIE_NAME + '=' + v + '; path=/; Secure; SameSite=Lax; max-age=86400';
-            let ahora = leerCookie(WAF_COOKIE_NAME);
-            if (ahora === v) {
-                log('WAF: cookie afd_azwaf_captcha reinyectada en document.cookie');
-                return true;
-            }
-            // Fallback sin Secure (por si el documento no es https en prueba local).
-            document.cookie =
-                WAF_COOKIE_NAME + '=' + v + '; path=/; SameSite=Lax; max-age=86400';
-            ahora = leerCookie(WAF_COOKIE_NAME);
-            if (ahora === v) {
-                log('WAF: cookie reinyectada (fallback sin Secure)');
-                return true;
-            }
-            log('WAF: cookie escrita pero no se lee igual (posible HttpOnly u otra path)');
-            // Igual devolvemos true: el intento de set ya ocurrió; el probe 403 dirá si sirvió.
+            await setWafCookieGm(v, {
+                expirationDate: parseJwtExp(v) || Math.floor(Date.now() / 1000) + 86400,
+            });
+            log(
+                'WAF: cookie afd_azwaf_captcha reinyectada vía GM_cookie.set (HttpOnly, ' +
+                    WAF_COOKIE_DOMAIN +
+                    ')',
+            );
             return true;
         } catch (e) {
-            log('WAF: no se pudo inyectar cookie: ' + ((e && e.message) || e));
+            log('WAF ERROR al set GM_cookie: ' + ((e && e.message) || e));
             return false;
         }
     }
 
     /**
-     * Asegura cookie WAF: sync página→LS; si falta en página, reinyecta desde LS.
-     * @returns {{ ok: boolean, source: string }}
+     * Asegura cookie WAF vía GM_cookie; si falta, reinyecta desde LS.
+     * @returns {Promise<{ ok: boolean, source: string, error?: string }>}
      */
-    function asegurarWafCaptcha() {
-        sincronizarWafCaptchaDesdePagina();
-        let cookieVal = leerCookie(WAF_COOKIE_NAME);
+    async function asegurarWafCaptcha() {
+        if (!gmCookieDisponible()) {
+            const err = errorGmCookieAusente();
+            log('WAF ERROR: ' + err.message);
+            return { ok: false, source: 'ninguno', error: err.message };
+        }
+        try {
+            await sincronizarWafCaptchaDesdePagina();
+        } catch (e) {
+            return { ok: false, source: 'ninguno', error: (e && e.message) || String(e) };
+        }
+        let cookieVal = '';
+        try {
+            cookieVal = await leerWafCookieGm();
+        } catch (e) {
+            return { ok: false, source: 'ninguno', error: (e && e.message) || String(e) };
+        }
         if (cookieVal) {
             return { ok: true, source: 'cookie' };
         }
         const guardado = cargarWafCaptchaGuardado();
         if (guardado && guardado.value) {
-            if (inyectarWafCookie(guardado.value)) {
+            if (await inyectarWafCookie(guardado.value)) {
                 return { ok: true, source: 'localStorage' };
             }
+            return {
+                ok: false,
+                source: 'ninguno',
+                error: 'tenía localStorage pero GM_cookie.set falló',
+            };
         }
         return { ok: false, source: 'ninguno' };
+    }
+
+    /**
+     * Tras captcha / carga: poll GM_cookie hasta hallar cookie o timeout.
+     * @returns {Promise<{ ok: boolean, source: string, error?: string }>}
+     */
+    async function esperarYAsegurarWafCaptcha(opts = {}) {
+        const maxMs = Math.max(2000, Number(opts.maxMs) || 20000);
+        const tickMs = Math.max(400, Number(opts.tickMs) || 1000);
+        const t0 = Date.now();
+        let ultimo = { ok: false, source: 'ninguno' };
+        let avisadoGm = false;
+        let avisadoUi = false;
+
+        while (Date.now() - t0 < maxMs) {
+            ultimo = await asegurarWafCaptcha();
+            if (ultimo.ok) return ultimo;
+            if (ultimo.error && /GM_cookie|GM\.cookie no disponible/i.test(ultimo.error)) {
+                if (!avisadoGm) {
+                    avisadoGm = true;
+                    log('WAF ERROR: ' + ultimo.error);
+                }
+                // Sin API no tiene sentido seguir poll-eando.
+                return ultimo;
+            }
+            if (dianUiListaTrasCaptcha() && !avisadoUi) {
+                avisadoUi = true;
+                log(
+                    'WAF: UI DIAN parece lista (soft) pero GM_cookie aún no ve afd_azwaf_captcha — sigo poll… ' +
+                        WAF_GM_HINT,
+                );
+                pintar('WAF: UI lista; esperando cookie HttpOnly (GM_cookie)…');
+            }
+            await sleepMs(tickMs);
+        }
+        if (dianUiListaTrasCaptcha() && !ultimo.ok) {
+            log(
+                'WAF: timeout poll — UI lista pero sin cookie vía GM_cookie. ' + WAF_GM_HINT,
+            );
+        }
+        return ultimo;
     }
 
     function resetWaf403Tracking() {
@@ -425,7 +623,7 @@
     function mensajeWafCaptchaNecesaria(extra) {
         const base =
             'WAF captcha necesaria: resuelve el captcha Azure en la página DIAN (recarga si hace falta). ' +
-            'Sin cookie afd_azwaf_captcha el scheduler no arranca.';
+            'Sin cookie afd_azwaf_captcha (HttpOnly vía GM_cookie) el scheduler no arranca.';
         return extra ? base + ' ' + extra : base;
     }
 
@@ -448,9 +646,9 @@
     }
 
     /**
-     * @returns {'seguir'|'reinyectar_reintentar'|'pausar'}
+     * @returns {Promise<'seguir'|'reinyectar_reintentar'|'pausar'>}
      */
-    function alRecibir403Dian() {
+    async function alRecibir403Dian() {
         waf403Seguidos += 1;
         log('WAF/DIAN 403 consecutivos: ' + waf403Seguidos + '/' + WAF_403_UMBRAL);
         if (waf403Seguidos < WAF_403_UMBRAL) return 'seguir';
@@ -461,11 +659,15 @@
                 log(
                     'WAF: ≥' +
                         WAF_403_UMBRAL +
-                        '×403 → reinyecto cookie desde localStorage (1 intento)',
+                        '×403 → reinyecto cookie desde localStorage vía GM_cookie (1 intento)',
                 );
-                inyectarWafCookie(guardado.value);
+                const ok = await inyectarWafCookie(guardado.value);
                 wafReinyectadoPor403 = true;
                 waf403Seguidos = 0;
+                if (!ok) {
+                    log('WAF: reinject GM_cookie.set falló');
+                    return 'pausar';
+                }
                 return 'reinyectar_reintentar';
             }
             log('WAF: ≥' + WAF_403_UMBRAL + '×403 y sin cookie en localStorage');
@@ -1138,25 +1340,29 @@
                 });
             });
 
-        const trasExito = (parsed) => {
+        const trasExito = async (parsed) => {
             resetWaf403Tracking();
-            sincronizarWafCaptchaDesdePagina();
+            try {
+                await sincronizarWafCaptchaDesdePagina();
+            } catch (_) {
+                /* sync best-effort tras OK */
+            }
             return parsed;
         };
 
         try {
-            return trasExito(await unaVez());
+            return await trasExito(await unaVez());
         } catch (e) {
             if (!esErrorHttp403(e)) {
                 // Otro error rompe la racha de 403 consecutivos.
                 waf403Seguidos = 0;
                 throw e;
             }
-            const accion = alRecibir403Dian();
+            const accion = await alRecibir403Dian();
             if (accion === 'reinyectar_reintentar') {
                 try {
                     log('WAF: probe Validador tras reinyectar cookie…');
-                    return trasExito(await unaVez());
+                    return await trasExito(await unaVez());
                 } catch (e2) {
                     if (esErrorHttp403(e2)) {
                         pausarPorWafCaptcha(
@@ -2039,9 +2245,13 @@
         clienteActual = null;
 
         try {
-            const waf = asegurarWafCaptcha();
+            const waf = await asegurarWafCaptcha();
             if (!waf.ok) {
-                pausarPorWafCaptcha('(ni cookie ni localStorage ' + CLAVE_WAF_CAPTCHA + ')');
+                pausarPorWafCaptcha(
+                    waf.error
+                        ? '(' + waf.error + ')'
+                        : '(ni cookie GM ni localStorage ' + CLAVE_WAF_CAPTCHA + ')',
+                );
                 return;
             }
             if (waf.source === 'localStorage') {
@@ -2427,9 +2637,16 @@
                 });
                 pintar('Detenido.');
             } else {
-                const waf = asegurarWafCaptcha();
+                pintar('WAF: comprobando cookie HttpOnly (GM_cookie)…');
+                const waf = await asegurarWafCaptcha();
                 if (!waf.ok) {
-                    pintar(mensajeWafCaptchaNecesaria('(ni cookie ni ' + CLAVE_WAF_CAPTCHA + ')'));
+                    pintar(
+                        mensajeWafCaptchaNecesaria(
+                            waf.error
+                                ? '(' + waf.error + ')'
+                                : '(ni cookie GM ni ' + CLAVE_WAF_CAPTCHA + ')',
+                        ),
+                    );
                     refrescarBoton();
                     return;
                 }
@@ -2481,39 +2698,57 @@
     instalarHookValidador();
     sincronizarTimeoutsCompartidos();
     crearPanel();
-    const wafInicio = asegurarWafCaptcha();
-    log(
-        `sandbox 2.0.14 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}`,
-    );
+    pintar('WAF: comprobando cookie HttpOnly vía GM_cookie…');
 
-    const estado = leerEstado();
-    if (!wafInicio.ok) {
-        if (estado.activo) {
-            guardarEstado({
-                activo: false,
-                ejecutando: false,
-                reintentoSoft: false,
-                proximo: 0,
-            });
-            refrescarBoton();
-        }
-        pintar(mensajeWafCaptchaNecesaria('(ni cookie ni localStorage)'));
-    } else if (!estado.activo) {
-        pintar(
-            wafInicio.source === 'localStorage'
-                ? 'Inactivo. WAF cookie restaurada desde localStorage. Pulsa Iniciar (solo POST).'
-                : 'Inactivo. Pulsa Iniciar (solo POST).',
+    (async () => {
+        const wafInicio = await esperarYAsegurarWafCaptcha({ maxMs: 20000, tickMs: 1000 });
+        log(
+            `sandbox 2.0.15 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
+                (wafInicio.error ? ` · err=${wafInicio.error}` : ''),
         );
-    } else {
-        // Tras hang/página rota: no retomar con ejecutando trabado.
-        marcarProgreso({ ejecutando: false });
-        iniciarWatchdog();
-        if (!estado.proximo || Date.now() >= estado.proximo) {
-            ejecutarCiclo();
-        } else {
-            programarSiguiente(Math.max(0, estado.proximo - Date.now()), {
-                soft: !!estado.reintentoSoft,
-            });
+
+        const estado = leerEstado();
+        if (!wafInicio.ok) {
+            if (estado.activo) {
+                guardarEstado({
+                    activo: false,
+                    ejecutando: false,
+                    reintentoSoft: false,
+                    proximo: 0,
+                });
+                refrescarBoton();
+            }
+            pintar(
+                mensajeWafCaptchaNecesaria(
+                    wafInicio.error
+                        ? '(' + wafInicio.error + ')'
+                        : '(ni cookie GM ni localStorage)',
+                ),
+            );
+            return;
         }
-    }
+
+        // Cookie hallada (o reinyectada): limpia el bloqueo WAF del panel.
+        if (!estado.activo) {
+            pintar(
+                wafInicio.source === 'localStorage'
+                    ? 'Inactivo. WAF cookie restaurada desde localStorage (GM_cookie). Pulsa Iniciar (solo POST).'
+                    : 'Inactivo. WAF cookie OK (GM_cookie → localStorage). Pulsa Iniciar (solo POST).',
+            );
+        } else {
+            // Tras hang/página rota: no retomar con ejecutando trabado.
+            marcarProgreso({ ejecutando: false });
+            iniciarWatchdog();
+            if (!estado.proximo || Date.now() >= estado.proximo) {
+                ejecutarCiclo();
+            } else {
+                programarSiguiente(Math.max(0, estado.proximo - Date.now()), {
+                    soft: !!estado.reintentoSoft,
+                });
+            }
+        }
+    })().catch((e) => {
+        log('WAF arranque ERROR: ' + ((e && e.message) || e));
+        pintar(mensajeWafCaptchaNecesaria('(' + ((e && e.message) || e) + ')'));
+    });
 })();

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.13-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check.
+// @version      2.0.14-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. Persistencia cookie WAF Azure (afd_azwaf_captcha).
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -153,8 +153,15 @@
     /** Watchdog hang + Validador timeout (segundos): GM_setValue preferido + localStorage fallback. */
     const CLAVE_WATCHDOG_SEG = 'ssSandboxWatchdogSeg';
     const WATCHDOG_PRESETS_SEG = [180, 360, 600];
+    /** Azure Front Door / WAF captcha cookie (JWT-like). Persistida en localStorage. */
+    const WAF_COOKIE_NAME = 'afd_azwaf_captcha';
+    const CLAVE_WAF_CAPTCHA = 'ssAfdAzwafCaptcha';
+    const WAF_403_UMBRAL = 5;
 
     let softSeguidos = 0;
+    let waf403Seguidos = 0;
+    /** Tras ≥5×403 solo reinyectamos una vez; si sigue 403 → pausa (sin bucle). */
+    let wafReinyectadoPor403 = false;
     let timerReintento = null;
     let timerWatchdog = null;
     let clienteActual = null;
@@ -258,6 +265,214 @@
         const ms = hangTimeoutMs();
         if (CONFIG.validador) CONFIG.validador.timeoutMs = ms;
         return ms;
+    }
+
+    // ─── WAF Azure captcha (afd_azwaf_captcha) ────────────────────────────────
+
+    /** Valor crudo tras `=` (sin decode): JWT WAF puede traer `=` de padding. */
+    function leerCookie(nombre) {
+        try {
+            const partes = String(document.cookie || '').split(';');
+            for (let i = 0; i < partes.length; i++) {
+                const p = partes[i];
+                const eq = p.indexOf('=');
+                if (eq < 0) continue;
+                const k = p.slice(0, eq).trim();
+                if (k !== nombre) continue;
+                return p.slice(eq + 1).trim();
+            }
+        } catch (_) {
+            /* ignore */
+        }
+        return '';
+    }
+
+    /** Exp (unix s) del payload JWT si el valor es JWT-like; si no, null. */
+    function parseJwtExp(token) {
+        try {
+            const parts = String(token || '').split('.');
+            if (parts.length < 2) return null;
+            let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4) b64 += '=';
+            const json = JSON.parse(atob(b64));
+            const exp = Number(json && json.exp);
+            return Number.isFinite(exp) && exp > 0 ? Math.floor(exp) : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function cargarWafCaptchaGuardado() {
+        try {
+            const raw = localStorage.getItem(CLAVE_WAF_CAPTCHA);
+            if (!raw) return null;
+            const o = JSON.parse(raw);
+            if (!o || !o.value) return null;
+            return {
+                value: String(o.value),
+                savedAt: Number(o.savedAt) || 0,
+                exp: o.exp != null ? Number(o.exp) : null,
+            };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function persistirWafCaptcha(valor, meta = {}) {
+        const v = String(valor || '').trim();
+        if (!v) return null;
+        const exp =
+            meta.exp != null && Number.isFinite(Number(meta.exp))
+                ? Math.floor(Number(meta.exp))
+                : parseJwtExp(v);
+        const entry = {
+            value: v,
+            savedAt: Number(meta.savedAt) || Date.now(),
+            exp: exp || null,
+        };
+        try {
+            localStorage.setItem(CLAVE_WAF_CAPTCHA, JSON.stringify(entry));
+        } catch (_) {
+            /* ignore */
+        }
+        return entry;
+    }
+
+    /** Cookie viva en página vs localStorage: gana la más nueva (exp JWT o savedAt). */
+    function sincronizarWafCaptchaDesdePagina() {
+        const cookieVal = leerCookie(WAF_COOKIE_NAME);
+        if (!cookieVal) return cargarWafCaptchaGuardado();
+        const guardado = cargarWafCaptchaGuardado();
+        const cookieExp = parseJwtExp(cookieVal);
+        if (!guardado || !guardado.value) {
+            return persistirWafCaptcha(cookieVal, { exp: cookieExp, savedAt: Date.now() });
+        }
+        if (guardado.value === cookieVal) {
+            return persistirWafCaptcha(cookieVal, {
+                exp: cookieExp || guardado.exp,
+                savedAt: Date.now(),
+            });
+        }
+        const gExp = Number(guardado.exp) || 0;
+        const cExp = Number(cookieExp) || 0;
+        if (cExp && gExp && cExp < gExp) {
+            log(
+                'WAF: cookie página más vieja que localStorage (exp) — se conserva storage',
+            );
+            return guardado;
+        }
+        if (!cExp && !gExp && Number(guardado.savedAt) > Date.now()) {
+            return guardado;
+        }
+        log('WAF: sincronizo afd_azwaf_captcha → localStorage (valor de página)');
+        return persistirWafCaptcha(cookieVal, { exp: cookieExp, savedAt: Date.now() });
+    }
+
+    function inyectarWafCookie(valor) {
+        const v = String(valor || '').trim();
+        if (!v) return false;
+        // No encodeURIComponent: el JWT suele llevar `=` de padding; hay que reinyectar tal cual.
+        try {
+            // Host actual (agendamiento.dian.gov.co); path=/ para Player.aspx y APIs.
+            document.cookie =
+                WAF_COOKIE_NAME + '=' + v + '; path=/; Secure; SameSite=Lax; max-age=86400';
+            let ahora = leerCookie(WAF_COOKIE_NAME);
+            if (ahora === v) {
+                log('WAF: cookie afd_azwaf_captcha reinyectada en document.cookie');
+                return true;
+            }
+            // Fallback sin Secure (por si el documento no es https en prueba local).
+            document.cookie =
+                WAF_COOKIE_NAME + '=' + v + '; path=/; SameSite=Lax; max-age=86400';
+            ahora = leerCookie(WAF_COOKIE_NAME);
+            if (ahora === v) {
+                log('WAF: cookie reinyectada (fallback sin Secure)');
+                return true;
+            }
+            log('WAF: cookie escrita pero no se lee igual (posible HttpOnly u otra path)');
+            // Igual devolvemos true: el intento de set ya ocurrió; el probe 403 dirá si sirvió.
+            return true;
+        } catch (e) {
+            log('WAF: no se pudo inyectar cookie: ' + ((e && e.message) || e));
+            return false;
+        }
+    }
+
+    /**
+     * Asegura cookie WAF: sync página→LS; si falta en página, reinyecta desde LS.
+     * @returns {{ ok: boolean, source: string }}
+     */
+    function asegurarWafCaptcha() {
+        sincronizarWafCaptchaDesdePagina();
+        let cookieVal = leerCookie(WAF_COOKIE_NAME);
+        if (cookieVal) {
+            return { ok: true, source: 'cookie' };
+        }
+        const guardado = cargarWafCaptchaGuardado();
+        if (guardado && guardado.value) {
+            if (inyectarWafCookie(guardado.value)) {
+                return { ok: true, source: 'localStorage' };
+            }
+        }
+        return { ok: false, source: 'ninguno' };
+    }
+
+    function resetWaf403Tracking() {
+        waf403Seguidos = 0;
+        wafReinyectadoPor403 = false;
+    }
+
+    function mensajeWafCaptchaNecesaria(extra) {
+        const base =
+            'WAF captcha necesaria: resuelve el captcha Azure en la página DIAN (recarga si hace falta). ' +
+            'Sin cookie afd_azwaf_captcha el scheduler no arranca.';
+        return extra ? base + ' ' + extra : base;
+    }
+
+    function pausarPorWafCaptcha(extra) {
+        resetWaf403Tracking();
+        const msg = mensajeWafCaptchaNecesaria(extra);
+        detener(msg, { sonido: true });
+        const err = new Error(msg);
+        err.name = 'WafBloqueo';
+        throw err;
+    }
+
+    function esWafBloqueo(e) {
+        return e && (e.name === 'WafBloqueo' || /WAF captcha necesaria/i.test(String(e.message || '')));
+    }
+
+    function esErrorHttp403(e) {
+        const msg = String((e && e.message) || e || '');
+        return /\bHTTP\s*403\b/i.test(msg) || (/\b403\b/.test(msg) && /Validador/i.test(msg));
+    }
+
+    /**
+     * @returns {'seguir'|'reinyectar_reintentar'|'pausar'}
+     */
+    function alRecibir403Dian() {
+        waf403Seguidos += 1;
+        log('WAF/DIAN 403 consecutivos: ' + waf403Seguidos + '/' + WAF_403_UMBRAL);
+        if (waf403Seguidos < WAF_403_UMBRAL) return 'seguir';
+
+        if (!wafReinyectadoPor403) {
+            const guardado = cargarWafCaptchaGuardado();
+            if (guardado && guardado.value) {
+                log(
+                    'WAF: ≥' +
+                        WAF_403_UMBRAL +
+                        '×403 → reinyecto cookie desde localStorage (1 intento)',
+                );
+                inyectarWafCookie(guardado.value);
+                wafReinyectadoPor403 = true;
+                waf403Seguidos = 0;
+                return 'reinyectar_reintentar';
+            }
+            log('WAF: ≥' + WAF_403_UMBRAL + '×403 y sin cookie en localStorage');
+            return 'pausar';
+        }
+        log('WAF: 403 tras reinyección previa — no se reinyecta de nuevo');
+        return 'pausar';
     }
 
     const claveClientes = () => {
@@ -879,48 +1094,87 @@
 
         // Misma fuente que watchdog hang (dropdown / ssSandboxWatchdogSeg).
         const timeoutMs = hangTimeoutMs();
-        return await new Promise((resolve, reject) => {
-            let listo = false;
-            const timer = setTimeout(() => {
-                if (listo) return;
-                listo = true;
-                reject(new Error('Validador timeout'));
-            }, timeoutMs);
+        const unaVez = () =>
+            new Promise((resolve, reject) => {
+                let listo = false;
+                const timer = setTimeout(() => {
+                    if (listo) return;
+                    listo = true;
+                    reject(new Error('Validador timeout'));
+                }, timeoutMs);
 
-            jq.ajax({
-                url,
-                type: 'POST',
-                data,
-                contentType: 'application/json; charset=UTF-8',
-                dataType: 'json',
-                success: (d) => {
-                    if (listo) return;
-                    listo = true;
-                    clearTimeout(timer);
-                    try {
-                        const parsed = parseRespuestaValidador(d);
-                        if (!parsed) reject(new Error('Validador: respuesta vacía'));
-                        else resolve(parsed);
-                    } catch (e) {
-                        reject(e);
-                    }
-                },
-                error: (xhr) => {
-                    if (listo) return;
-                    listo = true;
-                    clearTimeout(timer);
-                    const status = xhr && xhr.status;
-                    const body = (xhr && xhr.responseText) || '';
-                    reject(
-                        new Error(
-                            'Validador HTTP ' +
-                                status +
-                                (body ? ' ' + String(body).slice(0, 120) : ''),
-                        ),
-                    );
-                },
+                jq.ajax({
+                    url,
+                    type: 'POST',
+                    data,
+                    contentType: 'application/json; charset=UTF-8',
+                    dataType: 'json',
+                    success: (d) => {
+                        if (listo) return;
+                        listo = true;
+                        clearTimeout(timer);
+                        try {
+                            const parsed = parseRespuestaValidador(d);
+                            if (!parsed) reject(new Error('Validador: respuesta vacía'));
+                            else resolve(parsed);
+                        } catch (e) {
+                            reject(e);
+                        }
+                    },
+                    error: (xhr) => {
+                        if (listo) return;
+                        listo = true;
+                        clearTimeout(timer);
+                        const status = xhr && xhr.status;
+                        const body = (xhr && xhr.responseText) || '';
+                        reject(
+                            new Error(
+                                'Validador HTTP ' +
+                                    status +
+                                    (body ? ' ' + String(body).slice(0, 120) : ''),
+                            ),
+                        );
+                    },
+                });
             });
-        });
+
+        const trasExito = (parsed) => {
+            resetWaf403Tracking();
+            sincronizarWafCaptchaDesdePagina();
+            return parsed;
+        };
+
+        try {
+            return trasExito(await unaVez());
+        } catch (e) {
+            if (!esErrorHttp403(e)) {
+                // Otro error rompe la racha de 403 consecutivos.
+                waf403Seguidos = 0;
+                throw e;
+            }
+            const accion = alRecibir403Dian();
+            if (accion === 'reinyectar_reintentar') {
+                try {
+                    log('WAF: probe Validador tras reinyectar cookie…');
+                    return trasExito(await unaVez());
+                } catch (e2) {
+                    if (esErrorHttp403(e2)) {
+                        pausarPorWafCaptcha(
+                            'Sigue 403 tras reinyectar. Recarga y resuelve el captcha.',
+                        );
+                    } else {
+                        waf403Seguidos = 0;
+                    }
+                    throw e2;
+                }
+            }
+            if (accion === 'pausar') {
+                pausarPorWafCaptcha(
+                    'Demasiados 403. Recarga y resuelve el captcha Azure.',
+                );
+            }
+            throw e;
+        }
     }
 
     function deserializarObjValidador(valor) {
@@ -1785,6 +2039,15 @@
         clienteActual = null;
 
         try {
+            const waf = asegurarWafCaptcha();
+            if (!waf.ok) {
+                pausarPorWafCaptcha('(ni cookie ni localStorage ' + CLAVE_WAF_CAPTCHA + ')');
+                return;
+            }
+            if (waf.source === 'localStorage') {
+                log('WAF: cookie restaurada desde localStorage al inicio del ciclo');
+            }
+
             if (!(await asegurarPaginaLista())) {
                 recargarInicio('página rota (health-check sin jQuery)');
                 return;
@@ -1878,6 +2141,11 @@
                 detener(msg + ' · cola completa', { sonido: false });
             }
         } catch (e) {
+            if (esWafBloqueo(e)) {
+                // detener() ya corrió dentro de pausarPorWafCaptcha
+                return;
+            }
+            if (!leerEstado().activo) return;
             if (esFinCola(e)) {
                 detener(e.message, { sonido: false });
                 return;
@@ -2159,10 +2427,17 @@
                 });
                 pintar('Detenido.');
             } else {
+                const waf = asegurarWafCaptcha();
+                if (!waf.ok) {
+                    pintar(mensajeWafCaptchaNecesaria('(ni cookie ni ' + CLAVE_WAF_CAPTCHA + ')'));
+                    refrescarBoton();
+                    return;
+                }
                 if (window.Notification && Notification.permission === 'default') {
                     await Notification.requestPermission();
                 }
                 softSeguidos = 0;
+                resetWaf403Tracking();
                 localStorage.removeItem(claveSync());
                 // Forzar ejecutando=false: si quedó true de un ciclo a medias,
                 // ejecutarCiclo hacía return silencioso tras «Iniciando POST…».
@@ -2174,7 +2449,11 @@
                     reintentoSoft: false,
                 });
                 iniciarWatchdog();
-                pintar('Iniciando POST…');
+                pintar(
+                    waf.source === 'localStorage'
+                        ? 'Iniciando POST… (WAF cookie desde localStorage)'
+                        : 'Iniciando POST…',
+                );
                 ejecutarCiclo();
             }
             refrescarBoton();
@@ -2202,13 +2481,29 @@
     instalarHookValidador();
     sincronizarTimeoutsCompartidos();
     crearPanel();
+    const wafInicio = asegurarWafCaptcha();
     log(
-        `sandbox 2.0.13 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE}`,
+        `sandbox 2.0.14 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}`,
     );
 
     const estado = leerEstado();
-    if (!estado.activo) {
-        pintar('Inactivo. Pulsa Iniciar (solo POST).');
+    if (!wafInicio.ok) {
+        if (estado.activo) {
+            guardarEstado({
+                activo: false,
+                ejecutando: false,
+                reintentoSoft: false,
+                proximo: 0,
+            });
+            refrescarBoton();
+        }
+        pintar(mensajeWafCaptchaNecesaria('(ni cookie ni localStorage)'));
+    } else if (!estado.activo) {
+        pintar(
+            wafInicio.source === 'localStorage'
+                ? 'Inactivo. WAF cookie restaurada desde localStorage. Pulsa Iniciar (solo POST).'
+                : 'Inactivo. Pulsa Iniciar (solo POST).',
+        );
     } else {
         // Tras hang/página rota: no retomar con ejecutando trabado.
         marcarProgreso({ ejecutando: false });

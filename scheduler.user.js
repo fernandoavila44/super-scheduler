@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Super Scheduler (sandbox)
 // @namespace    super-scheduler
-// @version      2.0.20-sandbox
-// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (Horas/Reserva/Creo; Fechas solo fallback). Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie + cooldown 60s (máx 5) + Limpiar cookies.
+// @version      2.0.21-sandbox
+// @description  [SANDBOX] Agendamiento DIAN ValidadorValidar (un POST Horas al siguiente día hábil cacheado; Reserva/Creo). Correo inválido marca scheduled. Máscara PII fija. Timeout compartido watchdog+Validador 3/6/10 min (default 6). Health-check. WAF Azure captcha via GM_cookie + cooldown 60s (máx 5) + Limpiar cookies.
 // @match        https://agendamiento.dian.gov.co/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -1845,6 +1845,35 @@
         return false;
     }
 
+    const TEXTO_CORREO_INVALIDO = 'El campo CorreoElectronico de cliente es inválido';
+
+    function esMensajeCorreoInvalido(msg) {
+        const n = normalizarTextoMatch(msg);
+        if (!n) return false;
+        return n.includes(normalizarTextoMatch(TEXTO_CORREO_INVALIDO));
+    }
+
+    function textoRespuestaValidador(r) {
+        if (r == null) return '';
+        if (typeof r === 'string') return r;
+        const partes = [
+            mensajeErrorValidador(r),
+            r.ErrorString,
+            r.MensajeAdicional,
+            r.DetalleAdicional,
+        ];
+        try {
+            partes.push(JSON.stringify(r));
+        } catch (_) {
+            partes.push(String(r));
+        }
+        return partes.filter(Boolean).join(' ');
+    }
+
+    function respuestaTieneCorreoInvalido(r) {
+        return esMensajeCorreoInvalido(textoRespuestaValidador(r));
+    }
+
     function tokenInfo() {
         return String((CONFIG.validador && CONFIG.validador.infoServicioWeb) || '').trim();
     }
@@ -1993,77 +2022,15 @@
         return slots;
     }
 
-    async function consultarFechasFallback(cola, tipoCliente) {
-        const cfg = CONFIG.validador || {};
-        const recurso = cfg.recurso || 'CitasDIAN';
-        const token = tokenInfo();
-        const tipoVirt = String(cfg.tipoEspecialidadVirtual || '2');
-        const tipo = String(tipoCliente || '1');
-
-        const citaFechas = plantillaCita(tipo, tipoVirt);
-        citaFechas.Cola = {
-            IdEspecialidad: Number(cola.IdEspecialidad),
-            Nombre: cola.Nombre || null,
-        };
-
-        const rFechas = await postValidadorValidar({
-            Fuente: 'Validador',
-            Encontrado: false,
-            DetalleAdicional: 'manejadorEncontroFechas',
-            ObjetosEncontrados: [JSON.stringify(citaFechas), token, true],
-            Recurso: recurso,
-        });
-        if (!rFechas.Encontrado) {
-            throw new SinCupo('Fechas: ' + (rFechas.DetalleAdicional || 'sin cupo'));
-        }
-
-        const fechas = listaDesdeObjetosEncontrados(rFechas)
-            .map((x) => (typeof x === 'string' ? x : x && x.Fecha))
-            .filter(Boolean);
-        if (!fechas.length) throw new SinCupo('Fechas vacías');
-
-        const hoy = ymdHoyBogota();
-        const fechaFutura = fechas.find((f) => {
-            const ymd = ymdDeIsoCita(f);
-            return ymd && ymd > hoy;
-        });
-        if (!fechaFutura) {
-            throw new SinCupo(
-                'sin fechas posteriores a hoy (' +
-                    hoy +
-                    '); disponibles: ' +
-                    fechas.map(ymdDeIsoCita).join(', '),
-            );
-        }
-        if (ymdDeIsoCita(fechas[0]) !== ymdDeIsoCita(fechaFutura)) {
-            log(
-                `Fecha fallback: se omite hoy/pasado; se usa ${ymdDeIsoCita(fechaFutura)} (hoy Bogotá=${hoy})`,
-            );
-        }
-
-        const fechaElegida = fechaIsoParaHoras(fechaFutura);
-        const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
-        return { fechas, fechaConsultada: fechaElegida, slots };
-    }
-
     async function consultarFechasHoras(cola, tipoCliente) {
         const fechaElegida = FECHA_ISO_HORAS_CACHE;
-        log(`Horas directo con fecha hábil cacheada ${fechaElegida} (sin POST Fechas)`);
-        try {
-            const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
-            return {
-                fechas: [fechaElegida],
-                fechaConsultada: fechaElegida,
-                slots,
-            };
-        } catch (e) {
-            if (!esSinCupo(e)) throw e;
-            log(
-                'Horas vacío/falló con fecha cacheada → fallback Fechas: ' +
-                    ((e && e.message) || e),
-            );
-            return await consultarFechasFallback(cola, tipoCliente);
-        }
+        log(`Horas único POST fecha hábil cacheada ${fechaElegida} (sin POST Fechas)`);
+        const slots = await postHorasParaFecha(cola, tipoCliente, fechaElegida);
+        return {
+            fechas: [fechaElegida],
+            fechaConsultada: fechaElegida,
+            slots,
+        };
     }
 
     function usuarioDesdeCliente(cliente) {
@@ -2109,8 +2076,14 @@
             ObjetosEncontrados: [JSON.stringify(cita), token, true],
             Recurso: recurso,
         });
+        if (respuestaTieneCorreoInvalido(rReserva)) {
+            throw new CorreoClienteInvalido(
+                mensajeErrorValidador(rReserva) || TEXTO_CORREO_INVALIDO,
+            );
+        }
         if (!rReserva.Encontrado) {
             const err = mensajeErrorValidador(rReserva) || 'Reserva falló';
+            if (esMensajeCorreoInvalido(err)) throw new CorreoClienteInvalido(err);
             if (esMensajeClienteConCita(err)) throw new ClienteConCita(err);
             throw new ErrorAgendamiento('Reserva: ' + err, err);
         }
@@ -2129,8 +2102,14 @@
             ObjetosEncontrados: [JSON.stringify(cita), token, true],
             Recurso: recurso,
         });
+        if (respuestaTieneCorreoInvalido(rCreo)) {
+            throw new CorreoClienteInvalido(
+                mensajeErrorValidador(rCreo) || TEXTO_CORREO_INVALIDO,
+            );
+        }
         if (!rCreo.Encontrado) {
             const err = mensajeErrorValidador(rCreo) || 'CreoCita falló';
+            if (esMensajeCorreoInvalido(err)) throw new CorreoClienteInvalido(err);
             if (esMensajeClienteConCita(err)) throw new ClienteConCita(err);
             throw new ErrorAgendamiento('CreoCita: ' + err, err);
         }
@@ -2160,6 +2139,12 @@
     }
     ClienteConCita.prototype = Object.create(Error.prototype);
 
+    function CorreoClienteInvalido(msg) {
+        this.name = 'CorreoClienteInvalido';
+        this.message = msg || TEXTO_CORREO_INVALIDO;
+    }
+    CorreoClienteInvalido.prototype = Object.create(Error.prototype);
+
     function ErrorAgendamiento(msg, detalle) {
         this.name = 'ErrorAgendamiento';
         this.message = msg || 'error agendamiento';
@@ -2178,6 +2163,13 @@
     }
     function esClienteConCita(e) {
         return e && (e.name === 'ClienteConCita' || e instanceof ClienteConCita);
+    }
+    function esCorreoClienteInvalido(e) {
+        if (!e) return false;
+        if (e.name === 'CorreoClienteInvalido' || e instanceof CorreoClienteInvalido) {
+            return true;
+        }
+        return esMensajeCorreoInvalido((e && e.message) || e);
     }
     function esErrorAgendamiento(e) {
         return e && (e.name === 'ErrorAgendamiento' || e instanceof ErrorAgendamiento);
@@ -2661,6 +2653,48 @@
                 programarSiguiente(1000, { soft: false });
                 return;
             }
+            if (esCorreoClienteInvalido(e)) {
+                const detalle =
+                    TEXTO_CORREO_INVALIDO +
+                    (e && e.message && e.message !== TEXTO_CORREO_INVALIDO
+                        ? ' · ' + e.message
+                        : '');
+                log(
+                    'Correo inválido — scheduled=true + detalle; sigue al siguiente: ' +
+                        ((e && e.message) || e),
+                );
+                pintar(
+                    'Correo inválido ' +
+                        ((clienteActual && clienteActual.cedula) || '') +
+                        ' · marcado scheduled',
+                );
+                const sheetRes = await marcarAgendado({
+                    date: '',
+                    hour: '',
+                    detalle,
+                });
+                if (!sheetRes.sheetOk) {
+                    log(
+                        'AVISO: correo inválido pero Sheet no confirmó true — ' +
+                            (sheetRes.error || ''),
+                    );
+                    try {
+                        await actualizarClienteSheetConReintentos({
+                            cedula: clienteActual && clienteActual.cedula,
+                            scheduled: true,
+                            detalle,
+                        });
+                    } catch (e2) {
+                        log(
+                            'Sheet aún falló tras correo inválido: ' +
+                                ((e2 && e2.message) || e2),
+                        );
+                    }
+                }
+                softSeguidos = 0;
+                programarSiguiente(1000, { soft: false });
+                return;
+            }
             if (esErrorAgendamiento(e)) {
                 log('Error agendamiento (sin marcar true): ' + e.message);
                 await marcarSoloDetalle(e.detalle || e.message);
@@ -3024,7 +3058,7 @@
         // Si falta cookie pero hay LS → auto-reinject (sin reload) dentro de asegurar/esperar.
         const wafInicio = await esperarYAsegurarWafCaptcha({ maxMs: 20000, tickMs: 800 });
         log(
-            `sandbox 2.0.20 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
+            `sandbox 2.0.21 · hang+Validador=${watchdogSegundos()}s (${hangTimeoutMs()}ms) · fecha Horas cache ${FECHA_ISO_HORAS_CACHE} · WAF=${wafInicio.source}` +
                 (wafInicio.error ? ` · err=${wafInicio.error}` : ''),
         );
 
